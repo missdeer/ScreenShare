@@ -234,9 +234,10 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
                 assert b"type=1 subCode=1" in log and b"Disconnect" in log
                 sys.exit(0)
 
-            # The following raw update must still be aligned after both discarded messages.
+            # Discard unsupported or disabled clipboard messages without losing alignment.
             conn.sendall(struct.pack(">BxHH3H", 1, 0, 1, 0, 0, 0))
             conn.sendall(struct.pack(">B3xI", 3, 65537) + bytes(65537))
+            conn.sendall(struct.pack(">B7xII", 31, 0x6400000, 3) + b"bad")
             conn.sendall(struct.pack(">BxH4xHHi", 0, 1, 3, 2, 0) + bytes(6 * (pixel_format[0] // 8)))
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
 

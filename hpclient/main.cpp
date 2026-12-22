@@ -36,6 +36,7 @@ extern "C"
 #include "media.h"
 #include "renderer.h"
 #include "input.h"
+#include "clipboard.h"
 #include "templates.h"
 #include "dh_vector.h"
 
@@ -150,6 +151,28 @@ static int run_selfcheck()
         }
     };
 
+    {
+        const std::wstring sample = L"复制 \U0001f4cb\r\nsecond line";
+        auto plain = clipboard_packet(sample, false);
+        check(plain.size() > 8 && plain[0] == 6 && rd_be32((const uint8_t*)plain.data() + 4) == plain.size() - 8 &&
+                  plain.substr(8) == u8"复制 \U0001f4cb\nsecond line" && clipboard_text(plain.substr(8)) == sample,
+              "clipboard UTF-8 and line endings");
+        auto packed = clipboard_packet(sample, true);
+        if (packed.size() > 16) {
+            const auto* header = reinterpret_cast<const uint8_t*>(packed.data());
+            uint32_t size = rd_be32(header + 8);
+            auto payload = packed.substr(16);
+            check(header[0] == 0x1f && !header[2] && rd_be32(header + 12) == payload.size() &&
+                      clipboard_text(payload, size) == sample, "packed clipboard round trip");
+            check(clipboard_text(payload, size - 1).empty() && clipboard_text(payload, size + 1).empty() &&
+                      clipboard_text(payload.substr(1), size).empty(), "reject malformed clipboard blobs");
+        } else {
+            check(false, "pack clipboard");
+        }
+        check(clipboard_text("\xff").empty() && clipboard_text(std::string("a\0b", 3)).empty() &&
+                  clipboard_packet(std::wstring(maxClipboardText + 1, L'x'), false).empty(),
+              "reject invalid and oversized clipboard text");
+    }
     {
         uint8_t cmds[16]{};
         cmds[3] = 0x08;
@@ -1159,6 +1182,7 @@ static bool handle_avc_msg(Conn& c, const std::vector<uint8_t>& payload, MediaPa
 static std::mutex inputMutex;
 static std::condition_variable inputReady;
 static std::vector<uint8_t> pendingInput;
+static size_t pendingClipboardBytes;
 
 void queue_input(const uint8_t* bytes, size_t size)
 {
@@ -1167,7 +1191,7 @@ void queue_input(const uint8_t* bytes, size_t size)
     {
         return;
     }
-    if (pendingInput.size() + size > 65536)
+    if (pendingInput.size() - pendingClipboardBytes + size > 65536)
     {
         LOG("[rfb] input backlog exceeded, closing session\n");
         g_stop = true;
@@ -1196,6 +1220,7 @@ static void send_input(Conn& c)
                 return;
             }
             batch.swap(pendingInput);
+            pendingClipboardBytes = 0;
         }
         if (!c.send_all(batch.data(), batch.size()))
         {
@@ -1284,6 +1309,87 @@ static bool read_cursor(Conn& c, const uint8_t* rh, const uint8_t* format)
 static constexpr UINT WM_DISPLAY_READY = WM_APP + 4;
 static constexpr UINT_PTR resizeTimer = 1;
 
+static constexpr UINT WM_REMOTE_CLIPBOARD = WM_APP + 5;
+static constexpr UINT_PTR clipboardTimer = 2;
+static std::wstring pendingRemoteText;
+static bool sendClipboard, packedClipboard;
+static std::atomic<DWORD> clipboardSequence;
+
+static bool receive_clipboard(Conn& c, uint8_t type, bool enabled, uint32_t session) {
+    // The framework reads 15 more bytes after consuming the 0x1f message type.
+    uint8_t header[16]{};
+    const bool packed = type == 0x1f;
+    if (!c.recv_all(header + 1, packed ? 15 : 7)) {
+        return false;
+    }
+    uint32_t length = rd_be32(header + (packed ? 12 : 4));
+    uint32_t size = packed ? rd_be32(header + 8) : 0;
+    uint32_t id = packed ? rd_be32(header + 4) : 0;
+    if (!enabled || !length || (id && id != session) || length > (packed ? maxClipboardBlob : maxClipboardText) ||
+        (packed && (!size || size > maxClipboardBlob))) {
+        return c.discard(length);
+    }
+    std::string payload(length, 0);
+    if (!c.recv_all(payload.data(), length)) {
+        return false;
+    }
+    auto text = clipboard_text(payload, size);
+    if (!text.empty()) {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        pendingRemoteText = std::move(text);
+        PostMessageW(g_sh.hwnd, WM_REMOTE_CLIPBOARD, 0, 0);
+    }
+    return true;
+}
+
+static void sync_clipboard(HWND hwnd) {
+    static int retries;
+    KillTimer(hwnd, clipboardTimer);
+    if (g_stop) {
+        return;
+    }
+    if (!OpenClipboard(hwnd)) {
+        if (++retries <= 10) {
+            SetTimer(hwnd, clipboardTimer, 25, nullptr);
+        } else {
+            retries = 0;
+            std::lock_guard<std::mutex> lock(inputMutex);
+            pendingRemoteText.clear();
+            VLOG("[clipboard] clipboard busy\n");
+        }
+        return;
+    }
+    retries = 0;
+    std::wstring remote;
+    bool send, packed;
+    {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        remote.swap(pendingRemoteText);
+        send = sendClipboard;
+        packed = packedClipboard;
+    }
+    std::wstring local;
+    if (!remote.empty()) {
+        if (!write_clipboard_text(remote)) {
+            VLOG("[clipboard] could not set clipboard text\n");
+        }
+    } else if (send && GetClipboardOwner() != hwnd && GetClipboardSequenceNumber() != clipboardSequence &&
+               IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        local = read_clipboard_text();
+    }
+    clipboardSequence = GetClipboardSequenceNumber();
+    CloseClipboard();
+    if (!local.empty()) {
+        auto packet = clipboard_packet(local, packed);
+        std::lock_guard<std::mutex> lock(inputMutex);
+        if (!g_stop && !packet.empty() && pendingClipboardBytes + packet.size() <= 7 * 1024 * 1024) {
+            pendingInput.insert(pendingInput.end(), packet.begin(), packet.end());
+            pendingClipboardBytes += packet.size();
+            inputReady.notify_one();
+        }
+    }
+}
+
 static SIZE display_size(HWND hwnd)
 {
     RECT rc{};
@@ -1329,7 +1435,7 @@ static auto display_config(SIZE size)
 }
 
 static void ctrl_thread_fn(const std::string& host, int port, const std::string& user, const std::string& pass,
-                           bool observe)
+                           bool observe, bool clipboard)
 {
     Conn c;
     if (!connect_tcp(c, host, port))
@@ -1635,6 +1741,24 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
     LOG("[rfb] configuration sent (ViewerInformation, SetMode=%s, SetEncodings, FBUpdateRequest)\n",
         observe ? "observe" : "control");
 
+    clipboard = clipboard && modern && !observe;
+    const bool autoClipboard = clipboard && (cmds[14] & 0x04);
+    uint32_t clipboardSession = 0;
+    if (autoClipboard) {
+        const uint8_t enable[8] = {0x15, 0, 0, 1};
+        if (!c.send_all(enable, sizeof enable)) {
+            return;
+        }
+    }
+    if (clipboard && ((cmds[12] & 2) || (cmds[15] & 1))) {
+        std::lock_guard<std::mutex> lock(inputMutex);
+        packedClipboard = (cmds[15] & 1) != 0;
+        clipboardSequence = GetClipboardSequenceNumber();
+        sendClipboard = AddClipboardFormatListener(g_sh.hwnd) != FALSE;
+        if (!sendClipboard) {
+            LOG("[clipboard] could not monitor local changes (%lu)\n", GetLastError());
+        }
+    }
     MediaParams mp{};
     bool mediaStarted = false;
     std::thread writer;
@@ -1748,10 +1872,9 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
         { // Bell
             MessageBeep(MB_OK);
         }
-        else if (type == 3)
-        { // ServerCutText
-            uint8_t b[7];
-            if (!c.recv_all(b, sizeof b) || !c.discard(rd_be32(b + 3)))
+        else if (type == 3 || type == 0x1f)
+        {
+            if (!receive_clipboard(c, type, clipboard, clipboardSession))
             {
                 break;
             }
@@ -1774,6 +1897,17 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
                 break;
             }
             VLOG("[rfb] state change %u\n", state);
+            if (state == 2 && autoClipboard && (cmds[13] & 0x10)) {
+                // A pasteboard change notification requests a fresh full-data transfer.
+                uint8_t request[8] = {0x0b};
+                if (!rand_bytes(&clipboardSession, sizeof clipboardSession) || !clipboardSession) {
+                    continue;
+                }
+                wr_be32(request + 4, clipboardSession);
+                if (!c.send_all(request, sizeof request)) {
+                    break;
+                }
+            }
             if (state == 1)
             {
                 LOG("[rfb] remote user closed connection\n");
@@ -1787,6 +1921,9 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
         }
     }
 done:
+    if (sendClipboard) {
+        RemoveClipboardFormatListener(g_sh.hwnd);
+    }
     {
         std::lock_guard<std::mutex> lock(inputMutex);
         g_stop = true;
@@ -1817,6 +1954,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     switch (msg)
     {
+    case WM_CLIPBOARDUPDATE:
+    case WM_REMOTE_CLIPBOARD:
+        sync_clipboard(hwnd);
+        return 0;
     case WM_DISPLAY_READY:
         displayReady = true;
         requested = {LONG(wp), LONG(lp)};
@@ -1847,6 +1988,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_TIMER:
     {
+        if (wp == clipboardTimer) {
+            sync_clipboard(hwnd);
+            return 0;
+        }
         if (wp != resizeTimer)
         {
             break;
@@ -1910,6 +2055,7 @@ static void usage()
     printf("usage: hpclient.exe <host> [port] -u <user> -p <password> [options]\n"
            "  Control mode requests the window size on supported Macs (800x600 to 3840x2160).\n"
            "  --observe          view without sending mouse or keyboard input\n"
+           "  --clipboard        share plain text both ways in control mode (unencrypted, off by default)\n"
            "  Alt+Enter toggles fullscreen. Alt+F4 closes the viewer. Esc goes to the remote desktop.\n"
            "  --verbose          verbose logs\n"
            "  --selfcheck        run built-in self checks\n"
@@ -1960,6 +2106,7 @@ int main(int argc, char** argv)
     std::string host, user, pass;
     uint16_t port = 0;
     bool observe = false;
+    bool clipboard = false;
     if (argc < 2)
     {
         usage();
@@ -1979,6 +2126,11 @@ int main(int argc, char** argv)
         if (a == "--observe")
         {
             observe = true;
+            continue;
+        }
+        if (a == "--clipboard")
+        {
+            clipboard = true;
             continue;
         }
         if (a == "--verbose")
@@ -2064,7 +2216,7 @@ int main(int argc, char** argv)
     LOG("[d3d11] renderer ready\n");
     ShowWindow(g_sh.hwnd, SW_SHOW);
 
-    std::thread ctrl(ctrl_thread_fn, host, port, user, pass, observe);
+    std::thread ctrl(ctrl_thread_fn, host, port, user, pass, observe, clipboard);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)

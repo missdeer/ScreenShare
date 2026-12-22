@@ -6,8 +6,8 @@ It uses RFB over TCP for session setup and input, receives HEVC video over
 SRTP/UDP, and renders it with Direct3D 11. FFmpeg decodes video using NVIDIA
 NVDEC when available or the CPU otherwise.
 
-The client supports one video stream. Audio playback and clipboard sharing
-are currently unavailable.
+The client supports one video stream and optional plain-text clipboard sharing.
+Audio playback is currently unavailable.
 
 ## Build on Windows
 
@@ -23,7 +23,7 @@ Windows SDK, CMake 3.20 or newer, Ninja, and vcpkg. Set `VCPKG_ROOT` to your
 vcpkg directory and run these commands from the repository root.
 
 ```powershell
-& "$env:VCPKG_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows
+& "$env:VCPKG_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows zlib:x64-windows
 cmake -S hpclient -B hpclient/cmake-msvc-build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
 cmake --build hpclient/cmake-msvc-build
 .\hpclient\cmake-msvc-build\hpclient.exe --help
@@ -52,6 +52,11 @@ it as a command-line argument, which can be visible to local process tools.
   when entering or leaving fullscreen. Dimensions are rounded down to even
   values within 800×600 to 3840×2160. In view-only mode or when the Mac
   lacks support, the client scales the video locally.
+- Add `--clipboard` in control mode to share newly copied plain text in both
+  directions on supported Macs. Sharing is off by default and disabled in
+  `--observe` mode. Text copied in other Windows apps can reach the Mac even
+  while the viewer is in the background. Clipboard messages travel over the
+  unencrypted control connection. Use this only on a trusted network.
 - For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
 - Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
   In control mode, **Esc** goes to the Mac.
@@ -70,7 +75,15 @@ ctest --test-dir hpclient/cmake-msvc-build --output-on-failure
 ```
 
 It checks cryptographic test vectors, SRTP/SRTCP packet handling, session
-offers, and HEVC packet reassembly. It does not exercise the live display.
+offers, clipboard encoding, and HEVC packet reassembly. It does not exercise
+the live display.
+
+With Python and `pywin32` installed, run the clipboard loopback test on Windows.
+It uses a noninteractive window station with a separate clipboard.
+
+```powershell
+python hpclient/test_clipboard.py hpclient/cmake-msvc-build/hpclient.exe
+```
 
 ## License
 

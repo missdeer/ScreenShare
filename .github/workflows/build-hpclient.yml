@@ -24,7 +24,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows zlib:x64-windows
 
       - name: Build x64 Release
         run: |
@@ -39,7 +39,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist
           Copy-Item build/hpclient.exe, build/*.dll, LICENSE -Destination dist
-          foreach ($port in 'ffmpeg', 'ffnvcodec', 'openssl') {
+          foreach ($port in 'ffmpeg', 'ffnvcodec', 'openssl', 'zlib') {
             Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/share/$port/copyright" "dist/LICENSE-$port.txt"
           }
 

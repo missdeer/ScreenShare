@@ -12,9 +12,11 @@ endif()
 find_package(FFMPEG REQUIRED)
 find_path(FFNVCODEC_INCLUDE_DIR ffnvcodec/dynlink_loader.h REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(ZLIB REQUIRED)
 
 add_executable(hpclient
     main.cpp
+    clipboard.cpp
     input.cpp
     crypto.cpp
     offer.cpp
@@ -28,7 +30,7 @@ target_compile_options(hpclient PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 target_include_directories(hpclient PRIVATE ${FFMPEG_INCLUDE_DIRS} ${FFNVCODEC_INCLUDE_DIR})
 target_link_directories(hpclient PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(hpclient PRIVATE ws2_32 bcrypt ole32 user32 gdi32 d3d11 dxgi d3dcompiler
-    OpenSSL::Crypto ${FFMPEG_LIBRARIES})
+    OpenSSL::Crypto ZLIB::ZLIB ${FFMPEG_LIBRARIES})
 
 enable_testing()
 add_test(NAME selfcheck COMMAND hpclient --selfcheck)

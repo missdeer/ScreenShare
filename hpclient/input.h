@@ -7,7 +7,8 @@ struct D3D11_VIEWPORT;
 
 constexpr UINT WM_REMOTE_SIZE = WM_APP + 2;
 
-struct CursorImage {
+struct CursorImage
+{
     unsigned width, height, hotX, hotY;
     std::vector<uint32_t> pixels;
 };

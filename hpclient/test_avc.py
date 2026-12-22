@@ -1,0 +1,251 @@
+"""Run with python test_avc.py path/to/hpclient.exe [--observe] [--no-display-config]."""
+import ctypes
+from ctypes import wintypes
+import hmac
+import socket
+import struct
+import subprocess
+import sys
+import time
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+
+def avc(body):
+    # One framebuffer rectangle, encoding 1010.
+    return struct.pack(">BB5HIH", 0, 0, 1, 0, 0, 0, 0, 1010, len(body)) + body
+
+
+def send_frames(video, dest, master):
+    # 256x256 red x265 RExt frame, above NVDEC's minimum size on the RTX 4060 Ti.
+    params = [bytes.fromhex(s) for s in (
+        "40010c01ffff0408000003009e0800000300003c959409",
+        "4201010408000003009e0800000300003c9001010080b2caca94985e02d0100000030010000003019080",
+        "4401c07318301890")]
+    ap = b"\x60\x01" + b"".join(struct.pack(">H", len(p)) + p for p in params)
+    fragments = [ap, bytes.fromhex("620194ac74413951110e242bff8209f7e505a4aa77fca6b5600ebf94cf9488"),
+                 bytes.fromhex("620154115e31912913f0f40ae8151400534000000301150000059400001150")]
+
+    def crypt(key, iv, data):
+        return Cipher(algorithms.AES(key), modes.CTR(iv.to_bytes(16, "big"))).encryptor().update(data)
+
+    base = int.from_bytes(master[32:], "big") << 16
+    key = crypt(master[:32], base, bytes(32))
+    auth = crypt(master[:32], base ^ (1 << 64), bytes(20))
+    salt = int.from_bytes(crypt(master[:32], base ^ (2 << 64), bytes(14)), "big") << 16
+    for frame in range(8):
+        for i, payload in enumerate(fragments):
+            seq = frame * 3 + i
+            header = struct.pack(">BBHIIHHI", 0x90, 228 if i == 2 else 100, seq,
+                                 frame * 1500, 12345, 0xbede, 1, 0)
+            packet = header + crypt(key, salt ^ (12345 << 64) ^ (seq << 16), payload)
+            tag = hmac.digest(auth, packet + bytes(4), "sha1")[:10]
+            video.sendto(packet + tag, dest)
+        time.sleep(.02)
+
+
+def check_display(reader, hwnd):
+    rect = wintypes.RECT()
+    assert ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(rect))
+    w = min(3840, max(800, rect.right)) & ~1
+    h = min(2160, max(600, rect.bottom)) & ~1
+    header = struct.unpack(">BBHHHI", reader.read(12))
+    assert header == (29, 0, 192, 1, 1, 0), header
+    display = reader.read(156)
+    assert struct.unpack_from(">H", display)[0] == 184
+    flags, _, mm_w, mm_h, *layout = struct.unpack_from(">IIffIIHHIH", display, 122)
+    assert flags == 1 and mm_w > 0 and mm_h > 0
+    assert layout == [w, h, 0, 0, 7, 1]
+    assert struct.unpack(">IIIIdI", reader.read(28)) == (w, h, w, h, 60., 0)
+    return w, h
+
+
+def test_fullscreen(user, hwnd, reader):
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT),
+                    ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+    def bounds():
+        rect = wintypes.RECT()
+        assert user.GetWindowRect(hwnd, ctypes.byref(rect))
+        return bytes(rect)
+
+    info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+    user.MonitorFromWindow.restype = wintypes.HANDLE
+    monitor = wintypes.HANDLE(user.MonitorFromWindow(hwnd, 2))
+    assert user.GetMonitorInfoW(monitor, ctypes.byref(info))
+    original = bounds()
+    visible = user.IsWindowVisible(hwnd)
+    send = user.SendMessageW
+    for expected in [bytes(info.screen), original]:
+        send(hwnd, 0x104, 0x12, 1)  # Alt down
+        send(hwnd, 0x104, 0x0d, 0x20000001)  # Alt+Enter
+        send(hwnd, 0x104, 0x0d, 0x60000001)  # auto-repeat
+        send(hwnd, 0x105, 0x0d, 0xe0000001)
+        send(hwnd, 0x105, 0x12, 0xc0000001)
+        assert bounds() == expected
+        assert user.IsWindowVisible(hwnd) == visible
+        if resize:
+            check_display(reader, hwnd)
+
+
+def find_viewer(pid):
+    user = ctypes.windll.user32
+    hwnd = 0
+    process = wintypes.DWORD()
+    while True:
+        hwnd = user.FindWindowExW(0, hwnd, "HpClientWnd", None)
+        assert hwnd
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
+        if process.value == pid:
+            return hwnd
+
+
+def test_input(hwnd, conn, reader, observe):
+    user = ctypes.windll.user32
+    test_fullscreen(user, hwnd, reader)
+    rect = wintypes.RECT()
+    assert user.GetClientRect(hwnd, ctypes.byref(rect))
+    x, y = rect.right // 2, rect.bottom // 2
+    center = x | y << 16
+    # The synthetic video is square, with black bars left and right.
+    assert rect.right > rect.bottom
+    px = (2 * x - rect.right + rect.bottom) * 1920 // (2 * rect.bottom)
+    py = y * 1080 // rect.bottom
+    pt = wintypes.POINT(x, y)
+    assert user.ClientToScreen(hwnd, ctypes.byref(pt))
+    send = user.SendMessageW
+    send(hwnd, 0x200, 0, y << 16)  # ignore the left black bar
+    send(hwnd, 0x201, 1, center)
+    send(hwnd, 0x200, 1, 0xffff | (y << 16))
+    send(hwnd, 0x202, 0, center)
+    for _ in range(2):
+        send(hwnd, 0x20a, 60 << 16, (pt.x & 0xffff) | pt.y << 16)
+    send(hwnd, 0x100, 0x1b, 1)  # Esc
+    send(hwnd, 0x101, 0x1b, 1)
+    send(hwnd, 0x100, 0x11, 1)  # Ctrl, then loss of focus
+    send(hwnd, 0x08, 0, 0)
+    send(hwnd, 0x286, 0x4e2d, 1)  # WM_IME_CHAR
+    send(hwnd, 0x104, 0x12, 1)  # Alt+Left still goes to the remote desktop
+    send(hwnd, 0x104, 0x25, 0x20000001)
+    send(hwnd, 0x105, 0x25, 0xe0000001)
+    send(hwnd, 0x105, 0x12, 0xc0000001)
+    if not observe:
+        for mask, pos in [(1, px), (1, 0), (0, px), (8, px), (0, px)]:
+            assert struct.unpack(">BBHH", reader.read(6)) == (5, mask, pos, py)
+        for sym in [0xff1b, 0xffe3, 0x01004e2d]:
+            for down in (1, 0):
+                assert struct.unpack(">BB2xI", reader.read(8)) == (4, down, sym)
+        for down, sym in [(1, 0xffe9), (1, 0xff51), (0, 0xff51), (0, 0xffe9)]:
+            assert struct.unpack(">BB2xI", reader.read(8)) == (4, down, sym)
+        # An odd-width masked cursor, then a hidden cursor.
+        for w, h, data in [(3, 2, b"\xff" * 24 + b"\xa0\x40"), (0, 0, b"")]:
+            conn.sendall(struct.pack(">BxHHHHHi", 0, 1, int(w > 0), 0, w, h, -239) + data)
+            assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
+    # Earlier requests were ignored. Accept only the final size of a resize burst.
+    for width in (1080, 1001, 990):
+        assert user.SetWindowPos(hwnd, 0, 0, 0, width, 690, 0x16)
+    w, h = check_display(reader, hwnd) if resize else (800, 600)
+    conn.sendall(struct.pack(">BxH4xHHi", 0, 1, w, h, -223))
+    assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, w, h)
+    if not observe:
+        assert user.GetClientRect(hwnd, ctypes.byref(rect))
+        x, y = rect.right // 2, rect.bottom // 2
+        # Queue behind WM_REMOTE_SIZE so the pointer uses the acknowledged desktop.
+        assert user.PostMessageW(hwnd, 0x0f, 0, 0)  # paint the resized hidden window
+        assert user.PostMessageW(hwnd, 0x200, 0, x | y << 16)
+        px = (2 * x - rect.right + rect.bottom) * w // (2 * rect.bottom)
+        assert struct.unpack(">BBHH", reader.read(6)) == (5, 0, px, y * h // rect.bottom)
+
+
+observe = "--observe" in sys.argv
+supported = "--no-display-config" not in sys.argv
+resize = supported and not observe
+with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video:
+    for sock in (listener, video):
+        # Separate loopback addresses let both endpoints bind the same UDP port.
+        sock.bind(("127.0.0.2", 0))
+        sock.settimeout(5)
+    listener.listen()
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    args = [arg for arg in sys.argv[2:] if arg != "--no-display-config"]
+    proc = subprocess.Popen([sys.argv[1], *map(str, listener.getsockname()), "--verbose", *args],
+                            startupinfo=startup, stderr=subprocess.PIPE)
+    log = b""
+    try:
+        with listener.accept()[0] as conn, conn.makefile("rb") as reader:
+            conn.settimeout(5)
+            conn.sendall(b"RFB 003.889\n\x01\x01")
+            assert reader.read(13) == b"RFB 003.889\n\x01"
+            conn.sendall(bytes(4))
+            assert reader.read(1) == b"\x01"
+            hwnd = find_viewer(proc.pid)
+            extra = struct.pack(">HI3xB12x", 0, 0x30, 0x0c) if supported else b""
+            pixel_format = (16, 16, 0, 1, 31, 63, 31, 11, 5, 0) if observe else (32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+            conn.sendall(struct.pack(">HHBBBBHHHBBB3xI", 1920, 1080, *pixel_format, len(extra)) + extra)
+            assert reader.read(66)[0] == 0x21
+            assert reader.read(4) == struct.pack(">BxH", 10, 2 if observe else 1)
+            if resize:
+                check_display(reader, hwnd)
+            encodings = [1010, 0, -223] + ([] if observe else [-239])
+            assert reader.read(4) == struct.pack(">BxH", 2, len(encodings))
+            assert [struct.unpack(">i", reader.read(4))[0] for _ in encodings] == encodings
+            assert reader.read(10) == struct.pack(">BB4xHH", 3, 0, 1920, 1080)
+
+            # The following raw update must still be aligned after both discarded messages.
+            conn.sendall(struct.pack(">BxHH3H", 1, 0, 1, 0, 0, 0))
+            conn.sendall(struct.pack(">B3xI", 3, 65537) + bytes(65537))
+            conn.sendall(struct.pack(">BxH4xHHi", 0, 1, 3, 2, 0) + bytes(6 * (pixel_format[0] // 8)))
+            assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
+
+            config = struct.pack(">HHIHIHIHI10x", 1, 1, 0, 5001, 1, video.getsockname()[1], 1, 0, 0)
+            state = struct.pack(">BxHHH2x", 20, 6, 1, 4)
+            conn.sendall(avc(config) + state)
+            msg, size = struct.unpack(">BxH", reader.read(4))
+            assert msg == 0x1C
+            offer = reader.read(size)
+            audio_len, video_len = struct.unpack_from(">HH", offer, 6)
+            assert size == 0xDC - 4 + audio_len + video_len
+            assert offer.startswith(b"bplist00", 0x80 - 4)
+            assert offer.startswith(b"bplist00", size - video_len)
+            assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
+
+            answer = struct.pack(">HHIHHH4x", 2, 1, 1, 3, 2, 0) + b"abcde"
+            conn.sendall(avc(answer))
+            assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
+            rr, source = video.recvfrom(64)
+            assert len(rr) == 22 and rr[:4] == b"\x80\xc9\x00\x01"
+            destination = (conn.getpeername()[0], video.getsockname()[1])
+            assert source == destination, (source, destination)
+            video_start = size - video_len
+            send_frames(video, destination, offer[video_start-46:video_start])
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                line = proc.stderr.readline()
+                log += line
+                if not line or b"first frame presented" in line:
+                    break
+            assert b"first frame 256x256 yuv444p" in log
+            if b"(NVDEC)" in log:
+                assert b"CUDA -> D3D11 GPU copy active (3 planes)" in log
+            assert b"[d3d11] first frame presented" in log
+            assert b"first RTP: ssrc=00003039 pt=100" in log
+            test_input(hwnd, conn, reader, observe)
+            # Leave the decoder idle for longer than its queue timeout.
+            time.sleep(.5)
+            assert proc.poll() is None
+            ctypes.windll.user32.SendMessageW(hwnd, 0x100, 0x25, 1)  # Left
+            ctypes.windll.user32.SendMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
+            if not observe:
+                for down in (1, 0):
+                    assert struct.unpack(">BB2xI", reader.read(8)) == (4, down, 0xff51)
+            assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        log += proc.communicate()[1]
+        print(log.decode("utf-8", "replace").strip())
+    assert b"state change 4" in log and b"audioAnswer=3 video1Answer=2" in log
+    assert b"HEVC input error" not in log and b"HEVC output error" not in log
+    if not observe:
+        assert b"cursor 3x2 hotspot 1,0" in log and b"cursor 0x0" in log

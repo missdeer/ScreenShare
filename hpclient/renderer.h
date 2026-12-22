@@ -7,22 +7,32 @@ struct AVFrame;
 struct AVBufferRef;
 struct CudaFunctions;
 
-class Renderer {
-public:
+class Renderer
+{
+  public:
+    Renderer() = default;
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
     ~Renderer();
     HRESULT init(HWND window);
     HRESULT draw(HWND window, const AVFrame& frame);
-    const D3D11_VIEWPORT& viewport() const { return vp; }
-    AVBufferRef* cudaDevice() const { return hwDevice; }
+    const D3D11_VIEWPORT& viewport() const
+    {
+        return vp;
+    }
+    AVBufferRef* cudaDevice() const
+    {
+        return hwDevice;
+    }
 
-private:
+  private:
     bool copyCuda(const AVFrame& frame, int count);
-    void unregisterPlanes();
+    bool unregisterPlanes();
     CudaFunctions* cu = nullptr;
     AVBufferRef* hwDevice = nullptr;
     CUgraphicsResource registered[3] = {};
     bool interopFailed = false;
-    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> context;
     Ptr<IDXGISwapChain> swap;

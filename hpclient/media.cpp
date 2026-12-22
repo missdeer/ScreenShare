@@ -1,75 +1,119 @@
 #include "media.h"
-#include <cstring>
 
-void HevcDepacketizer::reset() {
+// Bound a single unfinished frame even if the sender never sets the RTP marker.
+static constexpr size_t maxAccessUnit = 64 * 1024 * 1024;
+
+void HevcDepacketizer::reset()
+{
     au_.clear();
-    haveTs_ = false;
-    ts_ = 0;
+    dropping_ = false;
+    fragmentType_ = -1;
     nalCount_ = 0;
+    lastNalCount_ = 0;
 }
 
-void HevcDepacketizer::append_nal(const uint8_t* nal, size_t len) {
-    static const uint8_t sc[4] = {0, 0, 0, 1};
-    au_.insert(au_.end(), sc, sc + 4);
+bool HevcDepacketizer::append_nal(const uint8_t* nal, size_t len)
+{
+    static constexpr uint8_t sc[] = {0, 0, 0, 1};
+    if (len < 2 || len > maxAccessUnit - sizeof sc || au_.size() > maxAccessUnit - sizeof sc - len)
+    {
+        return false;
+    }
+    au_.insert(au_.end(), sc, sc + sizeof sc);
     au_.insert(au_.end(), nal, nal + len);
-    nalCount_++;
+    ++nalCount_;
+    return true;
 }
 
-bool HevcDepacketizer::feed(uint32_t timestamp, bool marker, const uint8_t* payload, size_t len,
-                            std::vector<uint8_t>& au) {
-    bool flush = false;
-    if (haveTs_ && timestamp != ts_) {
-        // timestamp change: previous access unit is complete
-        flush = true;
-    } else if (!haveTs_) {
-        haveTs_ = true;
+bool HevcDepacketizer::feed(uint16_t sequence, uint32_t timestamp, bool marker, const uint8_t* payload, size_t len,
+                            std::vector<uint8_t>& au)
+{
+    if (timestamp != ts_)
+    {
+        // A new timestamp cannot complete a previous frame with a missing marker.
+        reset();
         ts_ = timestamp;
     }
-    if (flush) {
-        au.swap(au_);
-        au_.clear();
-        nalCount_ = 0;
-        ts_ = timestamp;
+    auto discard = [&]()
+    {
+        reset();
+        dropping_ = !marker;
+        return false;
+    };
+    if (dropping_ || (!au_.empty() && sequence != nextSeq_) || len < 2 || len > maxAccessUnit)
+    {
+        return discard();
     }
-    if (len >= 2) {
-        uint8_t nalType = (uint8_t)((payload[0] >> 1) & 0x3F);
-        if (nalType == 48) { // AP: aggregation packet
-            size_t off = 2;
-            while (off + 2 <= len) {
-                size_t sz = ((size_t)payload[off] << 8) | payload[off + 1];
-                off += 2;
-                if (off + sz > len) break;
-                if (sz >= 2) append_nal(payload + off, sz);
-                off += sz;
+    nextSeq_ = uint16_t(sequence + 1);
+    const uint8_t nalType = (payload[0] >> 1) & 0x3F;
+    if (fragmentType_ >= 0 && nalType != 49)
+    {
+        return discard();
+    }
+    if (nalType == 48)
+    {
+        size_t off = 2;
+        unsigned count = 0;
+        while (off + 2 <= len)
+        {
+            const size_t sz = (size_t(payload[off]) << 8) | payload[off + 1];
+            off += 2;
+            if (sz > len - off || !append_nal(payload + off, sz))
+            {
+                return discard();
             }
-        } else if (nalType == 49) { // FU: fragmentation unit
-            if (len >= 4) {
-                uint8_t fuHdr = payload[2];
-                bool start = (fuHdr & 0x80) != 0;
-                bool end = (fuHdr & 0x40) != 0;
-                uint8_t type = fuHdr & 0x3F;
-                if (start) {
-                    uint8_t nalHdr[2] = {(uint8_t)((payload[0] & 0x81) | (type << 1)), payload[1]};
-                    static const uint8_t sc[4] = {0, 0, 0, 1};
-                    au_.insert(au_.end(), sc, sc + 4);
-                    au_.insert(au_.end(), nalHdr, nalHdr + 2);
-                    au_.insert(au_.end(), payload + 3, payload + len);
-                    if (end && len >= 4) nalCount_++;
-                } else if (!au_.empty()) {
-                    au_.insert(au_.end(), payload + 3, payload + len);
-                    if (end) nalCount_++;
-                }
-            }
-        } else { // single NAL unit packet
-            append_nal(payload, len);
+            ++count;
+            off += sz;
+        }
+        if (off != len || count < 2)
+        {
+            return discard();
         }
     }
-    if (marker && !au_.empty() && !flush) {
-        au.swap(au_);
-        au_.clear();
-        nalCount_ = 0;
-        haveTs_ = false;
-        return true;
+    else if (nalType == 49)
+    {
+        if (len < 4)
+        {
+            return discard();
+        }
+        const bool start = (payload[2] & 0x80) != 0;
+        const bool end = (payload[2] & 0x40) != 0;
+        const uint8_t type = payload[2] & 0x3F;
+        if (start)
+        {
+            const uint8_t header[] = {uint8_t((payload[0] & 0x81) | (type << 1)), payload[1]};
+            if (end || fragmentType_ >= 0 || !append_nal(header, sizeof header))
+            {
+                return discard();
+            }
+            fragmentType_ = type;
+        }
+        else if (fragmentType_ != type)
+        {
+            return discard();
+        }
+        if (len - 3 > maxAccessUnit - au_.size() || (marker && !end))
+        {
+            return discard();
+        }
+        au_.insert(au_.end(), payload + 3, payload + len);
+        if (end)
+        {
+            fragmentType_ = -1;
+        }
     }
-    return flush;
+    else if (nalType >= 50 || !append_nal(payload, len))
+    {
+        return discard();
+    }
+
+    if (!marker)
+    {
+        return false;
+    }
+    au.swap(au_);
+    au_.clear();
+    lastNalCount_ = nalCount_;
+    nalCount_ = 0;
+    return true;
 }

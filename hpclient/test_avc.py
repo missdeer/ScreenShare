@@ -1,4 +1,4 @@
-"""Run with python test_avc.py path/to/hpclient.exe [--observe] [--no-display-config]."""
+"""Run with python test_avc.py path/to/hpclient.exe [--observe] [--no-display-config] [--busy]."""
 import ctypes
 from ctypes import wintypes
 import hmac
@@ -168,7 +168,7 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
     listener.listen()
     startup = subprocess.STARTUPINFO()
     startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
-    args = [arg for arg in sys.argv[2:] if arg != "--no-display-config"]
+    args = [arg for arg in sys.argv[2:] if arg not in ("--no-display-config", "--busy")]
     proc = subprocess.Popen([sys.argv[1], *map(str, listener.getsockname()), "--verbose", *args],
                             startupinfo=startup, stderr=subprocess.PIPE)
     log = b""
@@ -191,6 +191,24 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
             assert reader.read(4) == struct.pack(">BxH", 2, len(encodings))
             assert [struct.unpack(">i", reader.read(4))[0] for _ in encodings] == encodings
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 0, 1920, 1080)
+
+            if "--busy" in sys.argv:
+                conn.sendall(avc(struct.pack(">HHIII", 3, 1, 0, 1, 1)))
+                assert reader.read(1) == b""
+                title = ctypes.create_unicode_buffer(256)
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    ctypes.windll.user32.GetWindowTextW(hwnd, title, len(title))
+                    if "High Performance session already active" in title.value:
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError(title.value)
+                ctypes.windll.user32.SendMessageW(hwnd, 0x10, 0, 0)
+                assert proc.wait(timeout=5) == 0
+                log = proc.stderr.read()
+                assert b"type=1 subCode=1" in log and b"Disconnect" in log
+                sys.exit(0)
 
             # The following raw update must still be aligned after both discarded messages.
             conn.sendall(struct.pack(">BxHH3H", 1, 0, 1, 0, 0, 0))

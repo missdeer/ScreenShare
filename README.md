@@ -51,8 +51,11 @@ it as a command-line argument, which can be visible to local process tools.
 - For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
 - Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
   In control mode, **Esc** goes to the Mac.
-- Add `--verbose` for diagnostics. If login succeeds but video never appears,
-  check the UDP port in the `[media]` log and whether the firewall allows that traffic.
+- Add `--verbose` for diagnostics. If you see `[avc] server error: type=1 subCode=1`,
+  disconnect the existing High Performance session before reconnecting.
+  [Apple allows one active High Performance session per Mac](https://support.apple.com/guide/mac-help/mchl1883115d/mac).
+- If the `[media]` log shows a UDP port but video never appears, check whether
+  the firewall allows traffic on that port.
 
 ## Test
 

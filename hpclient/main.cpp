@@ -643,6 +643,7 @@ struct SharedState
     std::mutex frameMutex;
     std::shared_ptr<AVFrame> frame;
     std::atomic<bool> framePending{false};
+    std::atomic<bool> sessionBusy{false};
     std::atomic<uint64_t> presented{0};
     std::atomic<uint64_t> framesDecoded{0};
     std::atomic<uint64_t> rtpPackets{0};
@@ -1107,6 +1108,12 @@ static bool handle_avc_msg(Conn& c, const std::vector<uint8_t>& payload, MediaPa
         uint32_t errType = rd_be32(&payload[0xA]);
         uint32_t sub = rd_be32(&payload[0xE]);
         LOG("[avc] server error: type=%u subCode=%u\n", errType, sub);
+        if (ver == 1 && errType == 1 && sub == 1)
+        {
+            g_sh.sessionBusy = true;
+            LOG("[avc] High Performance session already active on the Mac. "
+                "Disconnect the existing session before reconnecting.\n");
+        }
         return false;
     }
     else
@@ -1769,7 +1776,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     static bool renderFailed = false;
     if (msg == WM_REMOTE_SIZE && !wp && !lp && !renderFailed)
     {
-        update_window_title("session ended");
+        update_window_title(g_sh.sessionBusy ? "High Performance session already active on the Mac" : "session ended");
     }
     if (handle_input(hwnd, msg, wp, lp, g_renderer.viewport()))
     {

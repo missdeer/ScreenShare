@@ -4,7 +4,8 @@
 Screen Sharing. It lets you view and control a Mac from a Windows desktop.
 It uses RFB over TCP for session setup and input, receives HEVC video over
 SRTP/UDP, and renders it with Direct3D 11. The client supports NVIDIA NVDEC,
-Intel Quick Sync Video through oneVPL, and FFmpeg software decoding.
+Intel Quick Sync Video through oneVPL, D3D11VA, D3D12VA, DXVA2, AMD AMF,
+and FFmpeg software decoding.
 
 The client supports one video stream and optional plain-text clipboard sharing.
 Audio playback is currently unavailable.
@@ -23,7 +24,7 @@ Windows SDK, CMake 3.20 or newer, Ninja, and vcpkg. Set `VCPKG_ROOT` to your
 vcpkg directory and run these commands from the repository root.
 
 ```powershell
-& "$env:VCPKG_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows zlib:x64-windows
+& "$env:VCPKG_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec,amf]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows zlib:x64-windows
 cmake -S hpclient -B hpclient/cmake-msvc-build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
 cmake --build hpclient/cmake-msvc-build
 .\hpclient\cmake-msvc-build\hpclient.exe --help
@@ -69,6 +70,13 @@ it as a command-line argument, which can be visible to local process tools.
   `--hwdec software` to select a decoder. If the selected hardware fails,
   the client falls back directly to software. Check the `[dec] first frame`
   log for the decoder actually used.
+- Use `--hwdec d3d11va`, `--hwdec d3d12va`, `--hwdec dxva2`, or `--hwdec amf`
+  to request HEVC Main 4:2:0 on SDR connections. These modes transfer decoded
+  frames through system memory for D3D11 presentation. HDR and the other
+  decoder modes keep the original offer. With 4:2:0, small colored text may
+  look softer. A software fallback keeps the negotiated stream.
+- AMD AMF needs a compatible AMD driver and an FFmpeg build that includes
+  the `hevc_amf` decoder. Without it, `--hwdec amf` falls back to software.
 - QSV supports 8-bit HEVC 4:4:4 with AYUV output. It needs an Intel GPU
   with a compatible oneVPL 2.x driver and `libvpl.dll` in Windows System32.
   Decoded frames stay on the GPU for rendering.
@@ -93,11 +101,13 @@ offers, clipboard encoding, and HEVC packet reassembly. It does not exercise
 the live display.
 
 On a Windows desktop with Python and `cryptography`, test playback and a
-resolution change with the HEVC 4:4:4 loopback stream. An explicit mode
-checks that the selected decoder was used. Omit `--hwdec qsv` to test auto.
+resolution change with HEVC. The test checks the offer and sends a 4:2:0
+or 4:4:4 stream to match. An explicit mode checks that the selected decoder
+was used. Omit `--hwdec` to test auto.
 
 ```powershell
 python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec qsv
+python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec d3d11va
 ```
 
 With Python and `pywin32` installed, run the clipboard loopback test on Windows.

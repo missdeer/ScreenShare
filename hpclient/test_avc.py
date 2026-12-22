@@ -1,12 +1,14 @@
-"""Run with python test_avc.py path/to/hpclient.exe [--hwdec MODE] [--observe] [--no-display-config] [--busy]."""
+"""Run with python test_avc.py path/to/hpclient.exe [--hwdec MODE] [--observe] [--no-display-config] [--busy] [--expect-fallback]."""
 import ctypes
 from ctypes import wintypes
 import hmac
+import plistlib
 import socket
 import struct
 import subprocess
 import sys
 import time
+import zlib
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
@@ -16,8 +18,23 @@ def avc(body):
 
 
 def send_frames(video, dest, master, resized=False):
-    # Red x265 RExt IDRs, with new parameter sets on the same stream after DesktopSize.
-    if resized:  # 800x600
+    # Red x265 IDRs with new parameter sets after DesktopSize.
+    if main420 and not resized:
+        params = ["40010c01ffff01600000030090000003000003003f959809",
+                  "42010101600000030090000003000003003fa00808040596566924caf016c080000003008000001e04",
+                  "4401c172b42240"]
+        data = bytes.fromhex(
+            "af0a60fa36823ff5709f4760344f7cee29c295c11c7d4604e86897c000000300000300000644")
+    elif main420:
+        params = ["40010c01ffff01600000030090000003000003005d959809",
+                  "42010101600000030090000003000003005da006420096596566924caf016c08000003000800000301e040",
+                  "4401c172b42240"]
+        data = bytes.fromhex(
+            "af0a60fa36823ff5709f4760344f7cee29c295c11c7d4604e86894200000030000030000030000030000030000030000"
+            "030000030000030000030000030000030000030000030000030000030000030000030000030000030000030000030000"
+            "030000030000030000030000030000030000030000030000030000030000030000030000030000030000030000030000"
+            "0300000300000300000300000300000494")
+    elif resized:  # 800x600
         params = ["40010c01ffff0408000003009e0800000300005a959809",
                   "4201010408000003009e0800000300005a9000c84012cb2cacd24995e02d010000030001000003001908",
                   "4401c172860c4624"]
@@ -189,7 +206,11 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
     listener.listen()
     startup = subprocess.STARTUPINFO()
     startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
-    args = [arg for arg in sys.argv[2:] if arg not in ("--no-display-config", "--busy")]
+    args = [arg for arg in sys.argv[2:] if arg not in ("--no-display-config", "--busy", "--expect-fallback")]
+    mode = args[args.index("--hwdec") + 1].lower() if "--hwdec" in args else "auto"
+    main420 = mode in ("d3d11va", "d3d12va", "dxva2", "amf")
+    expect_fallback = "--expect-fallback" in sys.argv
+    assert not expect_fallback or main420
     proc = subprocess.Popen([sys.argv[1], *map(str, listener.getsockname()), "--verbose", *args],
                             startupinfo=startup, stderr=subprocess.PIPE)
     log = b""
@@ -251,7 +272,9 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
             audio_len, video_len = struct.unpack_from(">HH", offer, 6)
             assert size == 0xDC - 4 + audio_len + video_len
             assert offer.startswith(b"bplist00", 0x80 - 4)
-            assert offer.startswith(b"bplist00", size - video_len)
+            video_offer = plistlib.loads(offer[-video_len:])
+            raw = zlib.decompress(video_offer["avcMediaStreamNegotiatorMediaBlob"])
+            assert raw[255:258] == bytes([0x40, 0xf7 if main420 else 0xff, 1])
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
 
             # A size change during negotiation must be picked up when streaming starts.
@@ -274,8 +297,15 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
                 log += line
                 if not line or b"first frame presented" in line:
                     break
-            mode = args[args.index("--hwdec") + 1].lower() if "--hwdec" in args else "auto"
-            if mode == "qsv" or b"(QSV)" in log:
+            if main420:
+                if mode == "amf" and b"does not include hevc_amf" not in log:
+                    assert b"AMF input 256x256" in log
+                if expect_fallback:
+                    assert b"falling back to software" in log
+                    assert b"first frame 256x256 yuvj420p (software)" in log
+                else:
+                    assert f"first frame 256x256 nv12 ({mode})".encode() in log
+            elif mode == "qsv" or b"(QSV)" in log:
                 assert mode in ("auto", "qsv")
                 assert b"first frame 256x256 ayuv (QSV)" in log
             else:
@@ -310,7 +340,7 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
         print(log.decode("utf-8", "replace").strip())
     assert b"state change 4" in log and b"audioAnswer=3 video1Answer=2" in log
     assert b"HEVC input error" not in log and b"HEVC output error" not in log
-    if mode == "qsv":
+    if mode == "qsv" or (main420 and not expect_fallback):
         assert b"falling back" not in log
     if not observe:
         assert b"cursor 3x2 hotspot 1,0" in log and b"cursor 0x0" in log

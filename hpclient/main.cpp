@@ -81,28 +81,38 @@ static void wr_be32(uint8_t* p, uint32_t v)
 
 static std::atomic<bool> g_stop{false};
 
+static const char* ffmpeg_backend(HwDec mode)
+{
+    switch (mode)
+    {
+    case HwDec::D3d11va: return "d3d11va";
+    case HwDec::D3d12va: return "d3d12va";
+    case HwDec::Dxva2: return "dxva2";
+    case HwDec::Amf: return "amf";
+    default: return nullptr;
+    }
+}
+
 static bool parse_hwdec(const char* value, HwDec& mode)
 {
+    for (HwDec backend : {HwDec::D3d11va, HwDec::D3d12va, HwDec::Dxva2, HwDec::Amf})
+    {
+        if (!_stricmp(value, ffmpeg_backend(backend)))
+        {
+            mode = backend;
+            return true;
+        }
+    }
     if (!_stricmp(value, "auto"))
-    {
         mode = HwDec::Auto;
-    }
     else if (!_stricmp(value, "nvdec"))
-    {
         mode = HwDec::Nvdec;
-    }
     else if (!_stricmp(value, "qsv"))
-    {
         mode = HwDec::Qsv;
-    }
     else if (!_stricmp(value, "software"))
-    {
         mode = HwDec::Software;
-    }
     else
-    {
         return false;
-    }
     return true;
 }
 
@@ -182,6 +192,10 @@ static int run_selfcheck()
         check(parse_hwdec("auto", mode) && mode == HwDec::Auto &&
                   parse_hwdec("QSV", mode) && mode == HwDec::Qsv &&
                   parse_hwdec("nvdec", mode) && mode == HwDec::Nvdec &&
+                  parse_hwdec("D3D11VA", mode) && mode == HwDec::D3d11va &&
+                  parse_hwdec("d3d12va", mode) && mode == HwDec::D3d12va &&
+                  parse_hwdec("dxva2", mode) && mode == HwDec::Dxva2 &&
+                  parse_hwdec("amf", mode) && mode == HwDec::Amf &&
                   parse_hwdec("software", mode) && mode == HwDec::Software &&
                   !parse_hwdec("", mode) && !parse_hwdec("unknown", mode),
               "hardware decoder selection");
@@ -356,13 +370,14 @@ static int run_selfcheck()
         bool ok = true;
         for (int mode : {7, 8})
         {
-            for (int hdrI = 0; hdrI < (mode == 7 ? 2 : 1); ++hdrI)
+            for (int variant = 0; variant < (mode == 7 ? 4 : 1); ++variant)
             {
-                bool hdr = hdrI == 1;
-                uint32_t ssrc = 0x9ABCDEF0u ^ (uint32_t)hdrI;
+                bool hdr = (variant & 1) != 0;
+                bool request420 = variant >= 2;
+                uint32_t ssrc = 0x9ABCDEF0u ^ (uint32_t)variant;
                 std::string callId = "12345678-1234-4234-8234-123456789ABC";
                 uint64_t ntp = 0xEED38F41FB163800ULL;
-                std::vector<uint8_t> blob = build_offer_blob(mode, hdr, ssrc, callId, ntp);
+                std::vector<uint8_t> blob = build_offer_blob(mode, hdr, ssrc, callId, ntp, request420);
                 if (blob.size() < 60)
                 {
                     ok = false;
@@ -425,6 +440,8 @@ static int run_selfcheck()
                 if (mode == 7)
                 {
                     exp[252] = 1;
+                    if (request420 && !hdr)
+                        exp[256] = 0xF7;
                 }
                 size_t ssrcOff = (mode == 8) ? 7 : 8;
                 uint64_t v = 0;
@@ -731,6 +748,7 @@ struct MediaParams
 
 struct SharedState
 {
+    HwDec hwdec = HwDec::Auto;
     std::mutex frameMutex;
     std::shared_ptr<AVFrame> frame;
     std::atomic<bool> framePending{false};
@@ -964,7 +982,7 @@ static std::thread start_media(SOCKET control, const MediaParams& mp)
         });
 }
 
-static void publish_frame(std::shared_ptr<AVFrame> latest)
+static void publish_frame(std::shared_ptr<AVFrame> latest, const char* decoder)
 {
     if (!latest)
     {
@@ -977,7 +995,7 @@ static void publish_frame(std::shared_ptr<AVFrame> latest)
         AVPixelFormat layout = cuda ? reinterpret_cast<AVHWFramesContext*>(latest->hw_frames_ctx->data)->sw_format
                                     : (AVPixelFormat)latest->format;
         LOG("[dec] first frame %dx%d %s (%s)\n", latest->width, latest->height,
-            qsv ? "ayuv" : av_get_pix_fmt_name(layout), qsv ? "QSV" : cuda ? "NVDEC" : "software");
+            qsv ? "ayuv" : av_get_pix_fmt_name(layout), decoder);
     }
     {
         std::lock_guard<std::mutex> lock(g_sh.frameMutex);
@@ -989,21 +1007,61 @@ static void publish_frame(std::shared_ptr<AVFrame> latest)
     }
 }
 
-static AVCodecContext* open_hevc_decoder(AVBufferRef* cuda)
+static AVCodecContext* open_hevc_decoder(AVBufferRef* cuda, HwDec mode, const AVPacket& first)
 {
-    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    const char* backend = ffmpeg_backend(mode);
+    const AVCodec* codec = mode == HwDec::Amf ? avcodec_find_decoder_by_name("hevc_amf")
+                                             : avcodec_find_decoder(AV_CODEC_ID_HEVC);
+    if (!codec && mode == HwDec::Amf)
+        LOG("[dec] FFmpeg does not include hevc_amf\n");
     AVCodecContext* dec = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (!dec)
     {
         return nullptr;
     }
+    dec->max_pixels = 8192LL * 8192;
+    if (mode == HwDec::Amf)
+    {
+        // AMF allocates its surface pool at open, before the decoder sees the in-band SPS.
+        AVCodecParserContext* parser = av_parser_init(AV_CODEC_ID_HEVC);
+        if (!parser)
+        {
+            avcodec_free_context(&dec);
+            return nullptr;
+        }
+        parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+        uint8_t* data = nullptr;
+        int size = 0;
+        int parsed = av_parser_parse2(parser, dec, &data, &size, first.data, first.size, AV_NOPTS_VALUE,
+                                      AV_NOPTS_VALUE, -1);
+        dec->width = parser->width;
+        dec->height = parser->height;
+        dec->coded_width = parser->coded_width;
+        dec->coded_height = parser->coded_height;
+        av_parser_close(parser);
+        if (parsed < 0 || dec->width <= 0 || dec->height <= 0)
+        {
+            avcodec_free_context(&dec);
+            return nullptr;
+        }
+        VLOG("[dec] AMF input %dx%d\n", dec->width, dec->height);
+    }
     if (cuda)
     {
         dec->hw_device_ctx = av_buffer_ref(cuda);
     }
-    dec->thread_count = dec->hw_device_ctx ? 1 : 3;
-    dec->max_pixels = 8192LL * 8192;
-    if (avcodec_open2(dec, codec, nullptr) < 0)
+    else if (backend)
+    {
+        AVHWDeviceType type = av_hwdevice_find_type_by_name(backend);
+        if (type == AV_HWDEVICE_TYPE_NONE ||
+            av_hwdevice_ctx_create(&dec->hw_device_ctx, type, nullptr, nullptr, 0) < 0)
+        {
+            avcodec_free_context(&dec);
+            return nullptr;
+        }
+    }
+    dec->thread_count = cuda || backend ? 1 : 3;
+    if ((cuda && !dec->hw_device_ctx) || avcodec_open2(dec, codec, nullptr) < 0)
     {
         avcodec_free_context(&dec);
     }
@@ -1020,13 +1078,27 @@ static int decode_ffmpeg(AVCodecContext* dec, AVPacket* packet, AVFrame* frame)
     }
     while ((result = avcodec_receive_frame(dec, frame)) >= 0)
     {
-        std::shared_ptr<AVFrame> latest(av_frame_clone(frame),
+        const bool download = frame->hw_frames_ctx && frame->format != AV_PIX_FMT_CUDA;
+        std::shared_ptr<AVFrame> latest(download ? av_frame_alloc() : av_frame_clone(frame),
                                         [](AVFrame* f)
                                         {
                                             av_frame_free(&f);
                                         });
+        const char* decoder = frame->format == AV_PIX_FMT_CUDA ? "NVDEC" : "software";
+        if (download)
+        {
+            auto* frames = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
+            decoder = av_hwdevice_get_type_name(frames->device_ctx->type);
+            if (!latest || frame->width > frames->width || frame->height > frames->height ||
+                av_hwframe_transfer_data(latest.get(), frame, 0) < 0 ||
+                av_frame_copy_props(latest.get(), frame) < 0)
+            {
+                av_frame_unref(frame);
+                return AVERROR_EXTERNAL;
+            }
+        }
         av_frame_unref(frame);
-        publish_frame(std::move(latest));
+        publish_frame(std::move(latest), decoder);
     }
     if (result != AVERROR(EAGAIN))
     {
@@ -1040,6 +1112,8 @@ static void decode_thread_fn()
 {
     auto* intel = g_renderer.qsvDevice();
     auto* cuda = g_renderer.cudaDevice();
+    HwDec mode = g_sh.hwdec;
+    const char* backend = cuda ? "NVDEC" : ffmpeg_backend(mode);
     std::shared_ptr<QsvDecoder> qsv;
     AVCodecContext* dec = nullptr;
     AVFrame* frame = av_frame_alloc();
@@ -1079,7 +1153,7 @@ static void decode_thread_fn()
             std::shared_ptr<AVFrame> output;
             if (!g_sh.hwDrawFailed && decode_qsv(qsv, intel, au.data(), uint32_t(au.size()), output))
             {
-                publish_frame(std::move(output));
+                publish_frame(std::move(output), "QSV");
                 continue;
             }
             LOG("[dec] QSV failed, falling back to software\n");
@@ -1091,17 +1165,19 @@ static void decode_thread_fn()
         packet->data = au.data();
         if (!dec)
         {
-            dec = open_hevc_decoder(cuda);
+            dec = open_hevc_decoder(cuda, mode, *packet);
         }
-        if (cuda)
+        if (backend)
         {
             int result = dec && !g_sh.hwDrawFailed ? decode_ffmpeg(dec, packet, frame) : AVERROR_EXTERNAL;
             if (result < 0 && result != AVERROR_INVALIDDATA)
             {
-                LOG("[dec] NVDEC failed, falling back to software\n");
+                LOG("[dec] %s failed, falling back to software\n", backend);
+                backend = nullptr;
                 cuda = nullptr;
+                mode = HwDec::Software;
                 avcodec_free_context(&dec);
-                dec = open_hevc_decoder(nullptr);
+                dec = open_hevc_decoder(nullptr, mode, *packet);
             }
         }
         if (!dec)
@@ -1110,7 +1186,7 @@ static void decode_thread_fn()
             g_stop = true;
             break;
         }
-        if (!cuda)
+        if (!backend)
         {
             decode_ffmpeg(dec, packet, frame);
         }
@@ -1170,7 +1246,10 @@ static bool handle_avc_msg(Conn& c, const std::vector<uint8_t>& payload, MediaPa
         vSsrc |= 0x80000000u;
         uint64_t ntpA = ntp_now(), ntpV = ntp_now();
         std::vector<uint8_t> audioOffer = build_offer_blob(8, false, aSsrc, uuid_upper(), ntpA);
-        std::vector<uint8_t> videoOffer = build_offer_blob(7, hdr, vSsrc, uuid_upper(), ntpV);
+        const bool request420 = ffmpeg_backend(g_sh.hwdec) && !hdr;
+        std::vector<uint8_t> videoOffer = build_offer_blob(7, hdr, vSsrc, uuid_upper(), ntpV, request420);
+        if (request420)
+            LOG("[avc] requesting HEVC 4:2:0 (SDR)\n");
         if (audioOffer.empty() || videoOffer.empty())
         {
             LOG("[avc] offer build failed\n");
@@ -2153,7 +2232,8 @@ static void usage()
     printf("usage: hpclient.exe <host> [port] -u <user> -p <password> [options]\n"
            "  Control mode requests the window size on supported Macs (800x600 to 3840x2160).\n"
            "  --observe          view without sending mouse or keyboard input\n"
-           "  --hwdec MODE       auto (default), nvdec, qsv (Intel oneVPL), or software\n"
+           "  --hwdec MODE       auto (default), nvdec, qsv (Intel oneVPL), software,\n"
+           "                     d3d11va, d3d12va, dxva2 or amf (AMD). The latter four request SDR 4:2:0.\n"
            "                     Auto prefers NVIDIA then Intel. Hardware failure falls back to software.\n"
            "  --clipboard        share plain text both ways in control mode (unencrypted, off by default)\n"
            "  Alt+Enter toggles fullscreen. Alt+F4 closes the viewer. Esc goes to the remote desktop.\n"
@@ -2207,7 +2287,7 @@ int main(int argc, char** argv)
     uint16_t port = 0;
     bool observe = false;
     bool clipboard = false;
-    HwDec hwdec = HwDec::Auto;
+    HwDec& hwdec = g_sh.hwdec;
     if (argc < 2)
     {
         usage();
@@ -2228,7 +2308,7 @@ int main(int argc, char** argv)
         {
             if (++i == argc || !parse_hwdec(argv[i], hwdec))
             {
-                LOG("--hwdec requires auto, nvdec, qsv or software\n");
+                LOG("--hwdec requires auto, nvdec, qsv, software, d3d11va, d3d12va, dxva2 or amf\n");
                 return 2;
             }
             continue;
@@ -2316,7 +2396,7 @@ int main(int argc, char** argv)
         DestroyWindow(g_sh.hwnd);
         return 1;
     }
-    if (hwdec != HwDec::Software && !g_renderer.cudaDevice() && !g_renderer.qsvDevice())
+    if (hwdec != HwDec::Software && !ffmpeg_backend(hwdec) && !g_renderer.cudaDevice() && !g_renderer.qsvDevice())
     {
         LOG("[dec] hardware decoder unavailable, falling back to software\n");
     }

@@ -12,6 +12,10 @@ enum class HwDec
     Auto,
     Nvdec,
     Qsv,
+    D3d11va,
+    D3d12va,
+    Dxva2,
+    Amf,
     Software
 };
 

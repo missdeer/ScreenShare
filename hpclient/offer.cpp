@@ -220,7 +220,8 @@ static void emit_int(std::vector<uint8_t>& o, uint64_t v)
     }
 }
 
-std::vector<uint8_t> build_offer_blob(int mode, bool hdr, uint32_t ssrc, const std::string& callId, uint64_t ntp64)
+std::vector<uint8_t> build_offer_blob(int mode, bool hdr, uint32_t ssrc, const std::string& callId, uint64_t ntp64,
+                                      bool request420)
 {
     if (callId.empty() || callId.size() > UINT16_MAX || (ssrc & 0xF0000000u) == 0)
     {
@@ -239,6 +240,15 @@ std::vector<uint8_t> build_offer_blob(int mode, bool hdr, uint32_t ssrc, const s
             return {};
         }
         raw[252] = 1;
+        if (request420 && !hdr)
+        {
+            // Clearing bit 3 of field 5.8 requests HEVC Main 4:2:0 in SDR.
+            if (raw.size() <= 257 || raw[255] != 0x40 || raw[256] != 0xFF || raw[257] != 0x01)
+            {
+                return {};
+            }
+            raw[256] = 0xF7;
+        }
     }
     size_t ssrcOff = (mode == 8) ? 7 : 8;
     if (raw[ssrcOff - 1] != 0x08)

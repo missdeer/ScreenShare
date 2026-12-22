@@ -1,0 +1,50 @@
+name: Build hpclient
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Identify runner image
+        id: image
+        run: '"version=$env:ImageVersion" >> $env:GITHUB_OUTPUT'
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: vcpkg-windows-2022-${{ steps.image.outputs.version }}-${{ hashFiles('.github/workflows/build-hpclient.yml') }}
+
+      - name: Install dependencies
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows
+
+      - name: Build x64 Release
+        run: |
+          & "$env:ProgramFiles\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cmake -S hpclient -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" &&
+            cmake --build build
+
+      - name: Run offline self-check
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Package runtime and licenses
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item build/hpclient.exe, build/*.dll, LICENSE -Destination dist
+          foreach ($port in 'ffmpeg', 'ffnvcodec', 'openssl') {
+            Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/share/$port/copyright" "dist/LICENSE-$port.txt"
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hpclient-windows-x64
+          path: dist/
+          if-no-files-found: error

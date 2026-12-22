@@ -1,0 +1,71 @@
+# ScreenShare
+
+`hpclient` is a Windows x64 client for the **High Performance** mode of Apple
+Screen Sharing. It lets you view and control a Mac from a Windows desktop.
+It uses RFB over TCP for session setup and input, receives HEVC video over
+SRTP/UDP, and renders it with Direct3D 11. FFmpeg decodes video using NVIDIA
+NVDEC when available or the CPU otherwise.
+
+The client supports one video stream. Audio playback and clipboard sharing
+are currently unavailable.
+
+## Build on Windows
+
+The [Build hpclient workflow](.github/workflows/build-hpclient.yml) builds and
+tests a Windows x64 Release on pushes, pull requests, and manual runs.
+Download `hpclient-windows-x64` from a successful run and extract the archive
+before launching `hpclient.exe`. Keep the DLLs beside the executable.
+
+### Build locally
+
+Use an x64 Visual Studio Developer PowerShell with the C++17 toolchain,
+Windows SDK, CMake 3.20 or newer, Ninja, and vcpkg. Set `VCPKG_ROOT` to your
+vcpkg directory and run these commands from the repository root.
+
+```powershell
+& "$env:VCPKG_ROOT\vcpkg.exe" install 'ffmpeg[core,avcodec,nvcodec]:x64-windows' ffnvcodec:x64-windows openssl:x64-windows
+cmake -S hpclient -B hpclient/cmake-msvc-build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build hpclient/cmake-msvc-build
+.\hpclient\cmake-msvc-build\hpclient.exe --help
+```
+
+## Connect to a Mac
+
+Enable Screen Sharing on a Mac that supports High Performance sessions and
+allow access for your macOS account. The client needs TCP port `5900` by
+default and the UDP video port negotiated during session setup.
+
+Replace `mac.local` and `alice` with the Mac's hostname or IP address and
+your account name. This example starts in view-only mode.
+
+```powershell
+$credential = Get-Credential -UserName 'alice' -Message 'Mac login'
+.\hpclient\cmake-msvc-build\hpclient.exe mac.local -u $credential.UserName -p $credential.GetNetworkCredential().Password --observe
+```
+
+The prompt keeps the password out of shell history. The client still receives
+it as a command-line argument, which can be visible to local process tools.
+
+- Remove `--observe` to send mouse and keyboard input. In control mode, resizing
+  the window also requests a matching virtual display size when the Mac supports it.
+- For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
+- Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
+  In control mode, **Esc** goes to the Mac.
+- Add `--verbose` for diagnostics. If login succeeds but video never appears,
+  check the UDP port in the `[media]` log and whether the firewall allows that traffic.
+
+## Test
+
+Run the offline self-check without connecting to a Mac.
+
+```powershell
+ctest --test-dir hpclient/cmake-msvc-build --output-on-failure
+```
+
+It checks cryptographic test vectors, SRTP/SRTCP packet handling, session
+offers, and HEVC packet reassembly. It does not exercise the live display.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) grants MIT-style permissions
+subject to the exclusions for Anthropic and related parties in Section 2.

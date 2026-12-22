@@ -1,4 +1,4 @@
-"""Run with python test_avc.py path/to/hpclient.exe [--observe] [--no-display-config] [--busy]."""
+"""Run with python test_avc.py path/to/hpclient.exe [--hwdec MODE] [--observe] [--no-display-config] [--busy]."""
 import ctypes
 from ctypes import wintypes
 import hmac
@@ -116,6 +116,7 @@ def find_viewer(pid):
 def test_input(hwnd, conn, reader, observe):
     user = ctypes.windll.user32
     test_fullscreen(user, hwnd, reader)
+    user.SendMessageW(hwnd, 0x0f, 0, 0)  # Refresh the hidden window's viewport after restoring.
     rect = wintypes.RECT()
     assert user.GetClientRect(hwnd, ctypes.byref(rect))
     x, y = rect.right // 2, rect.bottom // 2
@@ -273,7 +274,16 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
                 log += line
                 if not line or b"first frame presented" in line:
                     break
-            assert b"first frame 256x256 yuv444p" in log
+            mode = args[args.index("--hwdec") + 1].lower() if "--hwdec" in args else "auto"
+            if mode == "qsv" or b"(QSV)" in log:
+                assert mode in ("auto", "qsv")
+                assert b"first frame 256x256 ayuv (QSV)" in log
+            else:
+                assert b"first frame 256x256 yuv444p" in log
+            if mode == "nvdec":
+                assert b"(NVDEC)" in log
+            if mode == "software":
+                assert b"(software)" in log
             if b"(NVDEC)" in log:
                 assert b"CUDA -> D3D11 GPU copy active (3 planes)" in log
             assert b"[d3d11] first frame presented" in log
@@ -300,5 +310,7 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
         print(log.decode("utf-8", "replace").strip())
     assert b"state change 4" in log and b"audioAnswer=3 video1Answer=2" in log
     assert b"HEVC input error" not in log and b"HEVC output error" not in log
+    if mode == "qsv":
+        assert b"falling back" not in log
     if not observe:
         assert b"cursor 3x2 hotspot 1,0" in log and b"cursor 0x0" in log

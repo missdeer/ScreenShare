@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include <d3d10.h>
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cstdio>
@@ -22,14 +23,17 @@ Vertex vertex(uint id : SV_VertexID) {
     v.pos = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1);
     return v;
 }
-Texture2D<float> Y : register(t0), V : register(t2);
+Texture2D<float4> Y : register(t0);
+Texture2D<float> V : register(t2);
 Texture2D<float2> U : register(t1);
 SamplerState linearClamp : register(s0);
-cbuffer Color { float4 ranges; float4 matrixUV; float interleaved; };
+cbuffer Color { float4 ranges; float4 matrixUV; float planes; };
 float4 pixel(Vertex v) : SV_TARGET {
-    float y = Y.Sample(linearClamp,v.uv) * ranges.x + ranges.y;
-    float2 uv = U.Sample(linearClamp,v.uv);
-    if (!interleaved) uv.y = V.Sample(linearClamp,v.uv);
+    float4 sampleY = Y.Sample(linearClamp,v.uv);
+    // AYUV is stored in V, U, Y, A byte order.
+    float y = (planes == 1 ? sampleY.b : sampleY.r) * ranges.x + ranges.y;
+    float2 uv = planes == 1 ? sampleY.gr : U.Sample(linearClamp,v.uv);
+    if (planes == 3) uv.y = V.Sample(linearClamp,v.uv);
     uv = uv * ranges.z + ranges.w;
     return float4(y + matrixUV.x * uv.y, y + dot(matrixUV.yz,uv), y + matrixUV.w * uv.x, 1);
 }
@@ -50,7 +54,7 @@ Renderer::~Renderer()
     cuda_free_functions(&cu);
 }
 
-HRESULT Renderer::init(HWND window)
+HRESULT Renderer::init(HWND window, HwDec mode)
 {
     DXGI_SWAP_CHAIN_DESC desc = {};
     desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -60,16 +64,21 @@ HRESULT Renderer::init(HWND window)
     desc.OutputWindow = window;
     desc.Windowed = TRUE;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    auto create = [&](IDXGIAdapter* adapter)
+    auto create = [&](IDXGIAdapter* adapter, UINT flags = 0)
     {
         return D3D11CreateDeviceAndSwapChain(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-                                             nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swap, &device, nullptr,
+                                             nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &desc, &swap, &device, nullptr,
                                              &context);
     };
     // Match the DXGI adapter to the CUDA ordinal even on hybrid graphics systems.
     Ptr<IDXGIFactory1> factory;
-    if (av_hwdevice_find_type_by_name("cuda") != AV_HWDEVICE_TYPE_NONE && cuda_load_functions(&cu, nullptr) == 0 &&
-        cu->cuInit(0) == CUDA_SUCCESS && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+    if (mode != HwDec::Software)
+    {
+        CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    }
+    if (factory && (mode == HwDec::Auto || mode == HwDec::Nvdec) &&
+        av_hwdevice_find_type_by_name("cuda") != AV_HWDEVICE_TYPE_NONE && cuda_load_functions(&cu, nullptr) == 0 &&
+        cu->cuInit(0) == CUDA_SUCCESS)
     {
         Ptr<IDXGIAdapter1> adapter;
         for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
@@ -95,7 +104,27 @@ HRESULT Renderer::init(HWND window)
             av_buffer_unref(&hwDevice);
         }
     }
-    if (!hwDevice)
+    if (factory && !hwDevice && (mode == HwDec::Auto || mode == HwDec::Qsv))
+    {
+        Ptr<IDXGIAdapter1> adapter;
+        for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, &adapter)); ++i)
+        {
+            DXGI_ADAPTER_DESC1 info{};
+            if (SUCCEEDED(adapter->GetDesc1(&info)) && info.VendorId == 0x8086 &&
+                SUCCEEDED(create(adapter.Get(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT)))
+            {
+                // oneVPL and the UI share the immediate context on separate threads.
+                Ptr<ID3D10Multithread> threads;
+                if (SUCCEEDED(device.As(&threads)))
+                {
+                    threads->SetMultithreadProtected(TRUE);
+                    useQsv = true;
+                }
+                break;
+            }
+        }
+    }
+    if (!device)
     {
         CHECK_HR(create(nullptr));
     }
@@ -256,20 +285,25 @@ HRESULT Renderer::draw(HWND window, const AVFrame& f)
         height = rc.bottom;
     }
     const bool gpu = f.format == AV_PIX_FMT_CUDA;
+    const bool ayuv = f.format == AV_PIX_FMT_D3D11;
+    if (ayuv && (!useQsv || !f.data[0]))
+    {
+        return E_INVALIDARG;
+    }
     if (gpu && (!hwDevice || !f.hw_frames_ctx))
     {
         return E_INVALIDARG;
     }
     AVPixelFormat layout =
         gpu ? reinterpret_cast<AVHWFramesContext*>(f.hw_frames_ctx->data)->sw_format : (AVPixelFormat)f.format;
-    const auto* desc = av_pix_fmt_desc_get(layout);
-    if (!desc || desc->nb_components != 3 || desc->comp[1].plane != 1 ||
+    const auto* desc = av_pix_fmt_desc_get(ayuv ? AV_PIX_FMT_VUYX : layout);
+    if (!desc || desc->nb_components != 3 || (!ayuv && desc->comp[1].plane != 1) ||
         (desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE)))
     {
         return E_INVALIDARG;
     }
     int count = desc->comp[2].plane + 1;
-    if (count != 2 && count != 3)
+    if (!ayuv && count != 2 && count != 3)
     {
         return E_INVALIDARG;
     }
@@ -295,14 +329,29 @@ HRESULT Renderer::draw(HWND window, const AVFrame& f)
             int sx = i ? desc->log2_chroma_w : 0, sy = i ? desc->log2_chroma_h : 0;
             td.Width = (f.width + (1 << sx) - 1) >> sx;
             td.Height = (f.height + (1 << sy) - 1) >> sy;
+            if (ayuv)
+            {
+                td.Format = DXGI_FORMAT_AYUV;
+            }
             CHECK_HR(device->CreateTexture2D(&td, nullptr, &planes[i]));
-            CHECK_HR(device->CreateShaderResourceView(planes[i].Get(), nullptr, &views[i]));
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D.MipLevels = 1;
+            CHECK_HR(device->CreateShaderResourceView(planes[i].Get(), ayuv ? &view : nullptr, &views[i]));
         }
         frameW = f.width;
         frameH = f.height;
         format = layout;
     }
-    for (int i = 0; i < count; ++i)
+    if (ayuv)
+    {
+        auto* texture = reinterpret_cast<ID3D11Texture2D*>(f.data[0]);
+        UINT x = UINT(f.crop_left), y = UINT(f.crop_top);
+        D3D11_BOX box = {x, y, 0, x + UINT(frameW), y + UINT(frameH), 1};
+        context->CopySubresourceRegion(planes[0].Get(), 0, 0, 0, 0, texture, 0, &box);
+    }
+    for (int i = 0; !ayuv && i < count; ++i)
     {
         if (!f.data[i] || f.linesize[i] <= 0)
         {
@@ -362,7 +411,7 @@ HRESULT Renderer::draw(HWND window, const AVFrame& f)
                      -2 * kb * (1 - kb) / kg,
                      -2 * kr * (1 - kr) / kg,
                      2 * (1 - kb),
-                     count == 2 ? 1.f : 0.f,
+                     float(count),
                      0,
                      0,
                      0};
@@ -374,7 +423,8 @@ HRESULT Renderer::draw(HWND window, const AVFrame& f)
     context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
     const float black[] = {0, 0, 0, 1};
     context->ClearRenderTargetView(target.Get(), black);
-    ID3D11ShaderResourceView* inputs[] = {views[0].Get(), views[1].Get(), count == 3 ? views[2].Get() : nullptr};
+    ID3D11ShaderResourceView* inputs[] = {views[0].Get(), count >= 2 ? views[1].Get() : nullptr,
+                                         count == 3 ? views[2].Get() : nullptr};
     context->PSSetShaderResources(0, 3, inputs);
     context->Draw(3, 0);
     ID3D11ShaderResourceView* empty[3] = {};

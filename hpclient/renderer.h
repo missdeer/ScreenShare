@@ -7,6 +7,14 @@ struct AVFrame;
 struct AVBufferRef;
 struct CudaFunctions;
 
+enum class HwDec
+{
+    Auto,
+    Nvdec,
+    Qsv,
+    Software
+};
+
 class Renderer
 {
   public:
@@ -14,7 +22,7 @@ class Renderer
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
     ~Renderer();
-    HRESULT init(HWND window);
+    HRESULT init(HWND window, HwDec mode);
     HRESULT draw(HWND window, const AVFrame& frame);
     const D3D11_VIEWPORT& viewport() const
     {
@@ -24,6 +32,10 @@ class Renderer
     {
         return hwDevice;
     }
+    ID3D11Device* qsvDevice() const
+    {
+        return useQsv ? device.Get() : nullptr;
+    }
 
   private:
     bool copyCuda(const AVFrame& frame, int count);
@@ -32,6 +44,7 @@ class Renderer
     AVBufferRef* hwDevice = nullptr;
     CUgraphicsResource registered[3] = {};
     bool interopFailed = false;
+    bool useQsv = false;
     template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     Ptr<ID3D11Device> device;
     Ptr<ID3D11DeviceContext> context;

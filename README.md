@@ -3,8 +3,8 @@
 `hpclient` is a Windows x64 client for the **High Performance** mode of Apple
 Screen Sharing. It lets you view and control a Mac from a Windows desktop.
 It uses RFB over TCP for session setup and input, receives HEVC video over
-SRTP/UDP, and renders it with Direct3D 11. FFmpeg decodes video using NVIDIA
-NVDEC when available or the CPU otherwise.
+SRTP/UDP, and renders it with Direct3D 11. The client supports NVIDIA NVDEC,
+Intel Quick Sync Video through oneVPL, and FFmpeg software decoding.
 
 The client supports one video stream and optional plain-text clipboard sharing.
 Audio playback is currently unavailable.
@@ -28,6 +28,12 @@ cmake -S hpclient -B hpclient/cmake-msvc-build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=
 cmake --build hpclient/cmake-msvc-build
 .\hpclient\cmake-msvc-build\hpclient.exe --help
 ```
+
+CMake looks for the standalone [Intel VPL headers](https://github.com/intel/libvpl/releases/tag/v2.17.0)
+under `%VPL_ROOT%\include` or `%LOCALAPPDATA%\Intel\libvpl-2.17.0\api`.
+For an offline build, set `-DVPL_INCLUDE_DIR=<path-to-api>` to the directory
+containing `vpl/mfxdispatcher.h`. If the headers are missing, CMake downloads
+the checksum-pinned Intel 2.17.0 archive and uses only its headers.
 
 ## Connect to a Mac
 
@@ -58,6 +64,14 @@ it as a command-line argument, which can be visible to local process tools.
   while the viewer is in the background. Clipboard messages travel over the
   unencrypted control connection. Use this only on a trusted network.
 - For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
+- Use `--hwdec auto` (default) to prefer a CUDA device, then an Intel adapter
+  if CUDA is unavailable. Choose `--hwdec nvdec`, `--hwdec qsv`, or
+  `--hwdec software` to select a decoder. If the selected hardware fails,
+  the client falls back directly to software. Check the `[dec] first frame`
+  log for the decoder actually used.
+- QSV supports 8-bit HEVC 4:4:4 with AYUV output. It needs an Intel GPU
+  with a compatible oneVPL 2.x driver and `libvpl.dll` in Windows System32.
+  Decoded frames stay on the GPU for rendering.
 - Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
   In control mode, **Esc** goes to the Mac.
 - Add `--verbose` for diagnostics. If you see `[avc] server error: type=1 subCode=1`,
@@ -77,6 +91,14 @@ ctest --test-dir hpclient/cmake-msvc-build --output-on-failure
 It checks cryptographic test vectors, SRTP/SRTCP packet handling, session
 offers, clipboard encoding, and HEVC packet reassembly. It does not exercise
 the live display.
+
+On a Windows desktop with Python and `cryptography`, test playback and a
+resolution change with the HEVC 4:4:4 loopback stream. An explicit mode
+checks that the selected decoder was used. Omit `--hwdec qsv` to test auto.
+
+```powershell
+python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec qsv
+```
 
 With Python and `pywin32` installed, run the clipboard loopback test on Windows.
 It uses a noninteractive window station with a separate clipboard.

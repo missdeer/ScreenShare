@@ -65,21 +65,7 @@ it as a command-line argument, which can be visible to local process tools.
   while the viewer is in the background. Clipboard messages travel over the
   unencrypted control connection. Use this only on a trusted network.
 - For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
-- Use `--hwdec auto` (default) to prefer a CUDA device, then an Intel adapter
-  if CUDA is unavailable. Choose `--hwdec nvdec`, `--hwdec qsv`, or
-  `--hwdec software` to select a decoder. If the selected hardware fails,
-  the client falls back directly to software. Check the `[dec] first frame`
-  log for the decoder actually used.
-- Use `--hwdec d3d11va`, `--hwdec d3d12va`, `--hwdec dxva2`, or `--hwdec amf`
-  to request HEVC Main 4:2:0 on SDR connections. These modes transfer decoded
-  frames through system memory for D3D11 presentation. HDR and the other
-  decoder modes keep the original offer. With 4:2:0, small colored text may
-  look softer. A software fallback keeps the negotiated stream.
-- AMD AMF needs a compatible AMD driver and an FFmpeg build that includes
-  the `hevc_amf` decoder. Without it, `--hwdec amf` falls back to software.
-- QSV supports 8-bit HEVC 4:4:4 with AYUV output. It needs an Intel GPU
-  with a compatible oneVPL 2.x driver and `libvpl.dll` in Windows System32.
-  Decoded frames stay on the GPU for rendering.
+- Add [`--hwdec MODE`](#choose-a-video-decoder) to select a video decoder.
 - Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
   In control mode, **Esc** goes to the Mac.
 - Add `--verbose` for diagnostics. If you see `[avc] server error: type=1 subCode=1`,
@@ -87,6 +73,40 @@ it as a command-line argument, which can be visible to local process tools.
   [Apple allows one active High Performance session per Mac](https://support.apple.com/guide/mac-help/mchl1883115d/mac).
 - If the `[media]` log shows a UDP port but video never appears, check whether
   the firewall allows traffic on that port.
+
+### Choose a video decoder
+
+If your GPU supports HEVC Main but cannot decode 4:4:4, try `--hwdec d3d11va`.
+This example uses the credentials from the connection example above.
+
+```powershell
+.\hpclient\cmake-msvc-build\hpclient.exe mac.local -u $credential.UserName -p $credential.GetNetworkCredential().Password --observe --hwdec d3d11va
+```
+
+| Option | Decoder | SDR video request |
+| --- | --- | --- |
+| `--hwdec auto` (default) | Try NVIDIA NVDEC first, then Intel QSV if CUDA is unavailable | 4:4:4 |
+| `--hwdec nvdec` | NVIDIA NVDEC via CUDA | 4:4:4 |
+| `--hwdec qsv` | Intel Quick Sync Video via oneVPL | 4:4:4 |
+| `--hwdec software` | FFmpeg on the CPU | 4:4:4 |
+| `--hwdec d3d11va` | Direct3D 11 Video Acceleration | 4:2:0 |
+| `--hwdec d3d12va` | Direct3D 12 Video Acceleration | 4:2:0 |
+| `--hwdec dxva2` | DirectX Video Acceleration 2 | 4:2:0 |
+| `--hwdec amf` | AMD Advanced Media Framework | 4:2:0 |
+
+The four 4:2:0 modes request HEVC Main automatically on SDR connections.
+They transfer decoded frames through system memory for D3D11 presentation.
+Small colored text can look softer than with 4:4:4. All modes keep the
+original HDR offer.
+
+- QSV needs an Intel GPU with a compatible oneVPL 2.x driver and
+  `libvpl.dll` in Windows System32. It renders 8-bit 4:4:4 frames directly
+  from AYUV textures on the GPU.
+- AMF needs a compatible AMD driver and an FFmpeg build with `hevc_amf`.
+
+If hardware decoding fails, the client switches to software and keeps the
+negotiated stream. Check the decoder name in parentheses in the first-frame
+log, for example `[dec] first frame 1920x1080 nv12 (d3d11va)`.
 
 ## Test
 
@@ -108,6 +128,13 @@ was used. Omit `--hwdec` to test auto.
 ```powershell
 python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec qsv
 python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec d3d11va
+```
+
+On a machine without the AMD runtime, use the test script's
+`--expect-fallback` flag to verify that software decoding takes over.
+
+```powershell
+python hpclient/test_avc.py hpclient/cmake-msvc-build/hpclient.exe --hwdec amf --expect-fallback
 ```
 
 With Python and `pywin32` installed, run the clipboard loopback test on Windows.

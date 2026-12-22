@@ -1,0 +1,17 @@
+# Opt-in analyzer rules and style policies are outside the correctness baseline.
+# Win32 uses signed flag masks and integer pseudo-handles; enum sizes can be ABI contracts.
+Checks: >-
+  -*,clang-analyzer-*,bugprone-*,performance-*,
+  -clang-analyzer-optin.*,
+  -bugprone-easily-swappable-parameters,-bugprone-narrowing-conversions,-bugprone-reserved-identifier,
+  -bugprone-signed-bitwise,-bugprone-exception-escape,-bugprone-switch-missing-default-case,
+  -bugprone-unhandled-code-paths,-bugprone-macro-parentheses,-bugprone-crtp-constructor-accessibility,
+  -bugprone-throwing-static-initialization,-bugprone-inc-dec-in-conditions,-bugprone-empty-catch,
+  -bugprone-multi-level-implicit-pointer-conversion,-performance-enum-size,-performance-no-int-to-ptr
+HeaderFilterRegex: '[/\\](src|plugins)[/\\]'
+ExcludeHeaderFilterRegex: '[/\\]3rdparty[/\\]'
+FormatStyle: file
+CheckOptions:
+  bugprone-implicit-widening-of-multiplication-result.IgnoreConstantIntExpr: true
+  # These APIs all take explicit byte counts, sometimes narrowed to a Win32 DWORD.
+  bugprone-suspicious-stringview-data-usage.AllowedCallees: '_strnicmp;MultiByteToWideChar;IsUTF8;CheckUTF7'

@@ -281,6 +281,12 @@ bool handle_input(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, const D3D11_VIEWPOR
     switch (msg)
     {
     case WM_REMOTE_SIZE:
+        // Capture can end before the next mouse event supplies fresh coordinates.
+        if (buttons && fbW && fbH && wp && lp)
+        {
+            mouseX = int(int64_t(mouseX) * int(wp) / fbW);
+            mouseY = int(int64_t(mouseY) * int(lp) / fbH);
+        }
         fbW = int(wp);
         fbH = int(lp);
         if (!fbW || !fbH)

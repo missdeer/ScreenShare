@@ -46,8 +46,12 @@ $credential = Get-Credential -UserName 'alice' -Message 'Mac login'
 The prompt keeps the password out of shell history. The client still receives
 it as a command-line argument, which can be visible to local process tools.
 
-- Remove `--observe` to send mouse and keyboard input. In control mode, resizing
-  the window also requests a matching virtual display size when the Mac supports it.
+- Remove `--observe` to control the Mac. If the Mac supports dynamic resolution,
+  the client requests a virtual display matching the window's content area in
+  physical pixels. It updates the request 200 ms after resizing stops, including
+  when entering or leaving fullscreen. Dimensions are rounded down to even
+  values within 800×600 to 3840×2160. In view-only mode or when the Mac
+  lacks support, the client scales the video locally.
 - For a custom TCP port, put it immediately after the host, as in `mac.local 5901`.
 - Press **Alt+Enter** to toggle fullscreen and **Alt+F4** to close the viewer.
   In control mode, **Esc** goes to the Mac.

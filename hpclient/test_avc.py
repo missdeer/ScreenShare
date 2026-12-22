@@ -15,15 +15,27 @@ def avc(body):
     return struct.pack(">BB5HIH", 0, 0, 1, 0, 0, 0, 0, 1010, len(body)) + body
 
 
-def send_frames(video, dest, master):
-    # 256x256 red x265 RExt frame, above NVDEC's minimum size on the RTX 4060 Ti.
-    params = [bytes.fromhex(s) for s in (
-        "40010c01ffff0408000003009e0800000300003c959409",
-        "4201010408000003009e0800000300003c9001010080b2caca94985e02d0100000030010000003019080",
-        "4401c07318301890")]
+def send_frames(video, dest, master, resized=False):
+    # Red x265 RExt IDRs, with new parameter sets on the same stream after DesktopSize.
+    if resized:  # 800x600
+        params = ["40010c01ffff0408000003009e0800000300005a959809",
+                  "4201010408000003009e0800000300005a9000c84012cb2cacd24995e02d010000030001000003001908",
+                  "4401c172860c4624"]
+        data = bytes.fromhex(
+            "af1d145f41ef7358c640f7cf80fff1cc1fca5e173395aebeb3586d78f04086498c0000030000030386a81796034c4e1a"
+            "80000003000003000908930b93400000030000030000030026e08700000300000300000300000300b380000003000003"
+            "000003000003003520000003000003000003000003031e00000300000300000300000f08000003000003000003000033"
+            "6000000300000300000300006840000003000003000003000003000003000003000003000003000003000003000003000175")
+    else:  # 256x256
+        params = ["40010c01ffff0408000003009e0800000300003c959409",
+                  "4201010408000003009e0800000300003c9001010080b2caca94985e02d0100000030010000003019080",
+                  "4401c07318301890"]
+        data = bytes.fromhex("ac74413951110e242bff8209f7e505a4aa77fca6b5600ebf94cf9488"
+                             "115e31912913f0f40ae8151400534000000301150000059400001150")
+    params = map(bytes.fromhex, params)
     ap = b"\x60\x01" + b"".join(struct.pack(">H", len(p)) + p for p in params)
-    fragments = [ap, bytes.fromhex("620194ac74413951110e242bff8209f7e505a4aa77fca6b5600ebf94cf9488"),
-                 bytes.fromhex("620154115e31912913f0f40ae8151400534000000301150000059400001150")]
+    split = len(data) // 2
+    fragments = [ap, b"\x62\x01\x94" + data[:split], b"\x62\x01\x54" + data[split:]]
 
     def crypt(key, iv, data):
         return Cipher(algorithms.AES(key), modes.CTR(iv.to_bytes(16, "big"))).encryptor().update(data)
@@ -32,7 +44,8 @@ def send_frames(video, dest, master):
     key = crypt(master[:32], base, bytes(32))
     auth = crypt(master[:32], base ^ (1 << 64), bytes(20))
     salt = int.from_bytes(crypt(master[:32], base ^ (2 << 64), bytes(14)), "big") << 16
-    for frame in range(8):
+    start = 8 if resized else 0
+    for frame in range(start, start + 8):
         for i, payload in enumerate(fragments):
             seq = frame * 3 + i
             header = struct.pack(">BBHIIHHI", 0x90, 228 if i == 2 else 100, seq,
@@ -142,22 +155,29 @@ def test_input(hwnd, conn, reader, observe):
             conn.sendall(struct.pack(">BxHHHHHi", 0, 1, int(w > 0), 0, w, h, -239) + data)
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
     # Earlier requests were ignored. Accept only the final size of a resize burst.
-    for width in (1080, 1001, 990):
-        assert user.SetWindowPos(hwnd, 0, 0, 0, width, 690, 0x16)
-    w, h = check_display(reader, hwnd) if resize else (800, 600)
+    outer = wintypes.RECT()
+    assert user.GetWindowRect(hwnd, ctypes.byref(outer))
+    border_w = outer.right - outer.left - rect.right
+    border_h = outer.bottom - outer.top - rect.bottom
+    for width in (1080, 1001, 800):
+        assert user.SetWindowPos(hwnd, 0, 0, 0, width + border_w, 600 + border_h, 0x16)
+    w, h = 800, 600
+    if resize:
+        assert check_display(reader, hwnd) == (w, h)
+    if not observe:
+        # Keep a drag active across the acknowledgement, while video is still square.
+        send(hwnd, 0x0f, 0, 0)
+        send(hwnd, 0x201, 1, 400 | 300 << 16)
+        assert struct.unpack(">BBHH", reader.read(6)) == (5, 1, 960, 540)
     conn.sendall(struct.pack(">BxH4xHHi", 0, 1, w, h, -223))
     assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, w, h)
     if not observe:
-        assert user.GetClientRect(hwnd, ctypes.byref(rect))
-        x, y = rect.right // 2, rect.bottom // 2
-        # Queue behind WM_REMOTE_SIZE so the pointer uses the acknowledged desktop.
-        assert user.PostMessageW(hwnd, 0x0f, 0, 0)  # paint the resized hidden window
-        assert user.PostMessageW(hwnd, 0x200, 0, x | y << 16)
-        px = (2 * x - rect.right + rect.bottom) * w // (2 * rect.bottom)
-        assert struct.unpack(">BBHH", reader.read(6)) == (5, 0, px, y * h // rect.bottom)
+        assert user.PostMessageW(hwnd, 0x1f, 0, 0)  # WM_CANCELMODE after WM_REMOTE_SIZE
+        assert struct.unpack(">BBHH", reader.read(6)) == (5, 0, 400, 300)
 
 
 observe = "--observe" in sys.argv
+ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2
 supported = "--no-display-config" not in sys.argv
 resize = supported and not observe
 with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video:
@@ -180,6 +200,10 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
             conn.sendall(bytes(4))
             assert reader.read(1) == b"\x01"
             hwnd = find_viewer(proc.pid)
+            user = ctypes.windll.user32
+            user.GetWindowDpiAwarenessContext.restype = wintypes.HANDLE
+            context = wintypes.HANDLE(user.GetWindowDpiAwarenessContext(hwnd))
+            assert user.AreDpiAwarenessContextsEqual(context, ctypes.c_void_p(-4))
             extra = struct.pack(">HI3xB12x", 0, 0x30, 0x0c) if supported else b""
             pixel_format = (16, 16, 0, 1, 31, 63, 31, 11, 5, 0) if observe else (32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
             conn.sendall(struct.pack(">HHBBBBHHHBBB3xI", 1920, 1080, *pixel_format, len(extra)) + extra)
@@ -228,15 +252,20 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
             assert offer.startswith(b"bplist00", size - video_len)
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
 
+            # A size change during negotiation must be picked up when streaming starts.
+            assert user.SetWindowPos(hwnd, 0, 0, 0, 1121, 721, 0x16)
             answer = struct.pack(">HHIHHH4x", 2, 1, 1, 3, 2, 0) + b"abcde"
             conn.sendall(avc(answer))
             assert reader.read(10) == struct.pack(">BB4xHH", 3, 1, 1920, 1080)
+            if resize:
+                check_display(reader, hwnd)
             rr, source = video.recvfrom(64)
             assert len(rr) == 22 and rr[:4] == b"\x80\xc9\x00\x01"
             destination = (conn.getpeername()[0], video.getsockname()[1])
             assert source == destination, (source, destination)
             video_start = size - video_len
-            send_frames(video, destination, offer[video_start-46:video_start])
+            master = offer[video_start-46:video_start]
+            send_frames(video, destination, master)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 line = proc.stderr.readline()
@@ -249,9 +278,14 @@ with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as video
             assert b"[d3d11] first frame presented" in log
             assert b"first RTP: ssrc=00003039 pt=100" in log
             test_input(hwnd, conn, reader, observe)
+            send_frames(video, destination, master, resized=True)
             # Leave the decoder idle for longer than its queue timeout.
             time.sleep(.5)
             assert proc.poll() is None
+            if not observe:
+                # This point was in the left black bar until the 800x600 frame was presented.
+                ctypes.windll.user32.SendMessageW(hwnd, 0x200, 0, 50 | 120 << 16)
+                assert struct.unpack(">BBHH", reader.read(6)) == (5, 0, 50, 120)
             ctypes.windll.user32.SendMessageW(hwnd, 0x100, 0x25, 1)  # Left
             ctypes.windll.user32.SendMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
             if not observe:

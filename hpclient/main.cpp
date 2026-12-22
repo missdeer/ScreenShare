@@ -106,6 +106,24 @@ static bool pack_credentials(const std::string& user, const std::string& pass, s
     return true;
 }
 
+static bool supports_dynamic_resolution(uint32_t serverFlags, const uint8_t* cmds)
+{
+    // ServerInit only defines the display limit when the display-info bit is set.
+    const bool hasLimit = serverFlags & 0x10;
+    const unsigned maxDisplays = (serverFlags >> 5) & 7;
+    return (cmds[3] & 0x04) && (!hasLimit || maxDisplays > 0);
+}
+
+static SIZE display_pixels(LONG width, LONG height)
+{
+    if (width <= 0 || height <= 0)
+    {
+        return {};
+    }
+    // Keep HEVC dimensions even and within the Mac viewer's default dynamic range.
+    return {std::clamp(width, 800L, 3840L) & ~1L, std::clamp(height, 600L, 2160L) & ~1L};
+}
+
 // ------------------------------------------------------------------ self check
 
 static bool hex_eq(const std::vector<uint8_t>& v, const char* hex)
@@ -132,6 +150,21 @@ static int run_selfcheck()
         }
     };
 
+    {
+        uint8_t cmds[16]{};
+        cmds[3] = 0x08;
+        check(!supports_dynamic_resolution(0x30, cmds), "dynamic resolution requires command 29");
+        cmds[3] |= 0x04;
+        check(!supports_dynamic_resolution(0x10, cmds) && supports_dynamic_resolution(0x30, cmds) &&
+                  supports_dynamic_resolution(0, cmds),
+              "honor the advertised virtual display limit");
+        const SIZE minimum = display_pixels(640, 480);
+        const SIZE odd = display_pixels(1919, 1079);
+        const SIZE large = display_pixels(5120, 2880);
+        check(!display_pixels(0, 600).cx && !display_pixels(800, 0).cx && minimum.cx == 800 && minimum.cy == 600 &&
+                  odd.cx == 1918 && odd.cy == 1078 && large.cx == 3840 && large.cy == 2160,
+              "dynamic resolution bounds and even pixel dimensions");
+    }
     {
         uint16_t major, minor, port;
         check(parse_banner("RFB 003.889\n", major, minor) && major == 3 && minor == 889 &&
@@ -1254,12 +1287,11 @@ static constexpr UINT_PTR resizeTimer = 1;
 static SIZE display_size(HWND hwnd)
 {
     RECT rc{};
-    if (IsIconic(hwnd) || !GetClientRect(hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0)
+    if (IsIconic(hwnd) || !GetClientRect(hwnd, &rc))
     {
         return {};
     }
-    // Keep HEVC dimensions even and within the Mac viewer's default dynamic range.
-    return {std::clamp(rc.right, 800L, 3840L) & ~1L, std::clamp(rc.bottom, 600L, 2160L) & ~1L};
+    return display_pixels(rc.right, rc.bottom);
 }
 
 // Apple RFBSetDisplayConfiguration v1: one virtual display with one 1:1 SDR mode.
@@ -1490,7 +1522,8 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
                 {
                     return;
                 }
-                LOG("[rfb] extended info: serverFlags=%x cmds28=%d\n", serverFlags, (cmds[3] & 0x08) ? 1 : 0);
+                LOG("[rfb] extended info: serverFlags=%x cmds28=%d cmds29=%d\n", serverFlags,
+                    !!(cmds[3] & 0x08), !!(cmds[3] & 0x04));
                 if (serverFlags & 8)
                 {
                     LOG("[rfb] server unable to read the screen\n");
@@ -1547,7 +1580,7 @@ static void ctrl_thread_fn(const std::string& host, int port, const std::string&
         return;
     }
 
-    const bool canResize = !observe && (cmds[3] & 0x04) && (!(serverFlags & 0x10) || (serverFlags & 0xe0));
+    const bool canResize = !observe && supports_dynamic_resolution(serverFlags, cmds);
     SIZE initialSize{};
     if (canResize)
     {
@@ -1790,6 +1823,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         // The window may have changed size during media negotiation.
         SetTimer(hwnd, resizeTimer, 200, nullptr);
         return 0;
+    case WM_DPICHANGED:
+    {
+        RECT bounds = *reinterpret_cast<const RECT*>(lp);
+        if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_OVERLAPPEDWINDOW))
+        {
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+            {
+                bounds = monitor.rcMonitor;
+            }
+        }
+        SetWindowPos(hwnd, nullptr, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
     case WM_SIZE:
         InvalidateRect(hwnd, nullptr, FALSE);
         if (displayReady && wp != SIZE_MINIMIZED)
@@ -1860,6 +1908,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void usage()
 {
     printf("usage: hpclient.exe <host> [port] -u <user> -p <password> [options]\n"
+           "  Control mode requests the window size on supported Macs (800x600 to 3840x2160).\n"
            "  --observe          view without sending mouse or keyboard input\n"
            "  Alt+Enter toggles fullscreen. Alt+F4 closes the viewer. Esc goes to the remote desktop.\n"
            "  --verbose          verbose logs\n"
@@ -1980,6 +2029,11 @@ int main(int argc, char** argv)
         port = 5900;
     }
 
+    // Use physical pixels for the remote display, D3D viewport and mouse on every monitor.
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    {
+        VLOG("[window] could not enable per-monitor DPI awareness (%lu)\n", GetLastError());
+    }
     WNDCLASSW wc = {};
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleA(nullptr);

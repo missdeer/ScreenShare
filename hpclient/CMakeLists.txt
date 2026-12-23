@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(hpclient LANGUAGES CXX)
+project(hpclient VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -25,7 +25,9 @@ endif()
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
-add_executable(hpclient
+configure_file(version.h.in "${CMAKE_CURRENT_BINARY_DIR}/version.h" @ONLY)
+
+add_executable(hpclient WIN32
     main.cpp
     clipboard.cpp
     input.cpp
@@ -34,14 +36,15 @@ add_executable(hpclient
     media.cpp
     qsv.cpp
     renderer.cpp
+    hpclient.rc
 )
 
-# templates.h and dh_vector.h are checked in (regenerate with gen_templates.py / gen_dhvec.py).
+# templates.h, dh_vector.h and hpclient.ico are checked in (regenerate with gen_*.py).
 target_compile_definitions(hpclient PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_compile_options(hpclient PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
-target_include_directories(hpclient PRIVATE ${FFMPEG_INCLUDE_DIRS} ${FFNVCODEC_INCLUDE_DIR} ${VPL_INCLUDE_DIR})
+target_include_directories(hpclient PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${FFMPEG_INCLUDE_DIRS} ${FFNVCODEC_INCLUDE_DIR} ${VPL_INCLUDE_DIR})
 target_link_directories(hpclient PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(hpclient PRIVATE ws2_32 bcrypt ole32 user32 gdi32 d3d11 dxgi d3dcompiler
+target_link_libraries(hpclient PRIVATE ws2_32 bcrypt ole32 shell32 user32 gdi32 d3d11 dxgi d3dcompiler
     OpenSSL::Crypto ZLIB::ZLIB ${FFMPEG_LIBRARIES})
 
 enable_testing()

@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <shellapi.h>
 #include <memory>
 extern "C"
 {
@@ -38,6 +39,7 @@ extern "C"
 #include "qsv.h"
 #include "input.h"
 #include "clipboard.h"
+#include "resource.h"
 #include "templates.h"
 #include "dh_vector.h"
 
@@ -2281,32 +2283,85 @@ static int emit_offers(const char* dir)
     return 0;
 }
 
-int main(int argc, char** argv)
+static bool has_std_handle(DWORD id)
+{
+    HANDLE h = GetStdHandle(id);
+    return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
+}
+
+static void attach_parent_console()
+{
+    const bool needOut = !has_std_handle(STD_OUTPUT_HANDLE);
+    const bool needErr = !has_std_handle(STD_ERROR_HANDLE);
+    if ((!needOut && !needErr) || !AttachConsole(ATTACH_PARENT_PROCESS))
+    {
+        return;
+    }
+    FILE* stream = nullptr;
+    if (needOut)
+    {
+        freopen_s(&stream, "CONOUT$", "w", stdout);
+    }
+    if (needErr)
+    {
+        freopen_s(&stream, "CONOUT$", "w", stderr);
+    }
+}
+
+static std::vector<std::string> command_line_args()
+{
+    int argc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wargv)
+    {
+        return {};
+    }
+    std::vector<std::string> args;
+    args.reserve(size_t(argc));
+    for (int i = 0; i < argc; ++i)
+    {
+        int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        if (len > 1)
+        {
+            std::string s(size_t(len - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), len, nullptr, nullptr);
+            args.push_back(std::move(s));
+        }
+        else
+        {
+            args.emplace_back();
+        }
+    }
+    LocalFree(wargv);
+    return args;
+}
+
+static int run_app(const std::vector<std::string>& args, HINSTANCE hInstance, int nCmdShow)
 {
     std::string host, user, pass;
     uint16_t port = 0;
     bool observe = false;
     bool clipboard = false;
     HwDec& hwdec = g_sh.hwdec;
-    if (argc < 2)
+    if (args.size() < 2)
     {
         usage();
         return 2;
     }
-    for (int i = 1; i < argc; ++i)
+    for (size_t i = 1; i < args.size(); ++i)
     {
-        std::string a = argv[i];
+        const std::string& a = args[i];
         if (a == "--selfcheck")
         {
             return run_selfcheck();
         }
-        if (a == "--emit-offer" && i + 1 < argc)
+        if (a == "--emit-offer" && i + 1 < args.size())
         {
-            return emit_offers(argv[++i]);
+            return emit_offers(args[++i].c_str());
         }
         if (a == "--hwdec")
         {
-            if (++i == argc || !parse_hwdec(argv[i], hwdec))
+            if (++i == args.size() || !parse_hwdec(args[i].c_str(), hwdec))
             {
                 LOG("--hwdec requires auto, nvdec, qsv, software, d3d11va, d3d12va, dxva2 or amf\n");
                 return 2;
@@ -2328,14 +2383,14 @@ int main(int argc, char** argv)
             g_verbose = true;
             continue;
         }
-        if ((a == "-u" || a == "--user") && i + 1 < argc)
+        if ((a == "-u" || a == "--user") && i + 1 < args.size())
         {
-            user = argv[++i];
+            user = args[++i];
             continue;
         }
-        if ((a == "-p" || a == "--password") && i + 1 < argc)
+        if ((a == "-p" || a == "--password") && i + 1 < args.size())
         {
-            pass = argv[++i];
+            pass = args[++i];
             continue;
         }
         if (a == "-h" || a == "--help")
@@ -2376,12 +2431,17 @@ int main(int argc, char** argv)
     {
         VLOG("[window] could not enable per-monitor DPI awareness (%lu)\n", GetLastError());
     }
-    WNDCLASSW wc = {};
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wnd_proc;
-    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.hInstance = hInstance;
+    wc.hIcon = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                             GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.lpszClassName = L"HpClientWnd";
-    RegisterClassW(&wc);
+    RegisterClassExW(&wc);
     g_sh.hwnd = CreateWindowExW(0, wc.lpszClassName, L"HP Screen Sharing", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                                 CW_USEDEFAULT, 1280, 800, nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_sh.hwnd)
@@ -2408,7 +2468,7 @@ int main(int argc, char** argv)
         return 1;
     }
     LOG("[d3d11] renderer ready\n");
-    ShowWindow(g_sh.hwnd, SW_SHOW);
+    ShowWindow(g_sh.hwnd, nCmdShow);
 
     std::thread ctrl(ctrl_thread_fn, host, port, user, pass, observe, clipboard);
 
@@ -2435,4 +2495,10 @@ int main(int argc, char** argv)
     g_sh.frame.reset();
     WSACleanup();
     return 0;
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
+{
+    attach_parent_console();
+    return run_app(command_line_args(), hInstance, nCmdShow);
 }

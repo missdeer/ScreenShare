@@ -1,0 +1,40 @@
+#include <winver.h>
+#include "resource.h"
+#include "version.h"
+
+#pragma code_page(65001)
+
+IDI_APP_ICON ICON "hpclient.ico"
+
+VS_VERSION_INFO VERSIONINFO
+    FILEVERSION     HPCLIENT_VERSION_MAJOR,HPCLIENT_VERSION_MINOR,HPCLIENT_VERSION_PATCH,HPCLIENT_VERSION_TWEAK
+    PRODUCTVERSION  HPCLIENT_VERSION_MAJOR,HPCLIENT_VERSION_MINOR,HPCLIENT_VERSION_PATCH,HPCLIENT_VERSION_TWEAK
+    FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+    FILEFLAGS       VS_FF_DEBUG
+#else
+    FILEFLAGS       0x0L
+#endif
+    FILEOS          VOS_NT_WINDOWS32
+    FILETYPE        VFT_APP
+    FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Fan Yang"
+            VALUE "FileDescription",  "HP Screen Sharing Client"
+            VALUE "FileVersion",      HPCLIENT_VERSION_STR
+            VALUE "InternalName",     "hpclient"
+            VALUE "LegalCopyright",   "Copyright (C) 2026 Fan Yang"
+            VALUE "OriginalFilename", "hpclient.exe"
+            VALUE "ProductName",      "ScreenShare"
+            VALUE "ProductVersion",   HPCLIENT_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
